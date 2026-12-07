@@ -17,7 +17,7 @@ T_IDLE  = 3                         # sec   - silence appended after the sweep
 VOLUME = 1                          # int   - gain of the sweep
 
 # ENTER POSITION 
-position = "test_1mic"    # Name of the position, used for folder naming when      saving recordings and RIRs. Adjust as needed for your measurement setup.
+position = "test_1mic_with_lourdes_2"    # Name of the position, used for folder naming when      saving recordings and RIRs. Adjust as needed for your measurement setup.
 
 # SPECIFY MICROPHONE CHANNEL
 mic_channel = 9  # Microphone channel number from soundcard or from totalmix.

@@ -74,19 +74,83 @@ def get_direct_path_idx(rir: np.ndarray, threshold_db: float = 3.0) -> int:
     return int(peaks[0]) if len(peaks) else int(abs_rir.argmax())
 
 
-def energy_decay_curve(rir: np.ndarray) -> np.ndarray:
+def lundeby(energy: np.ndarray, fs: float, max_iter: int = 10) -> tuple:
+    """
+    Lundeby et al. (1995) iterative estimate of the decay/noise crossing point.
+    Returns (crossing_idx, noise_energy, decay_slope_db_per_s).
+    """
+    n_tot = len(energy)
+    # step 1: coarse envelope (10-50 ms windows) and noise from last 10 %
+    win   = max(int(0.03 * fs), 1)
+    n     = n_tot // win
+    env   = 10 * np.log10(energy[:n * win].reshape(n, win).mean(1) + 1e-300)
+    tt    = (np.arange(n) + 0.5) * win
+    noise = energy[int(0.9 * n_tot):].mean()
+    ndb   = 10 * np.log10(noise + 1e-300)
+    # step 2: first regression from 0 dB to noise + 10 dB
+    idx = np.where(env > ndb + 10)[0]
+    if len(idx) < 2:
+        return n_tot, noise, np.nan
+    idx = idx[idx <= idx[-1]]
+    slope, icpt = np.polyfit(tt[:idx[-1] + 1], env[:idx[-1] + 1], 1)
+    if slope >= 0:
+        return n_tot, noise, np.nan
+    cross = int(np.clip((ndb - icpt) / slope, 1, n_tot))
+    for _ in range(max_iter):
+        # new window: ~5 intervals per 10 dB of decay
+        db_per_sample = -slope
+        win = max(int(10 / db_per_sample / 5), int(0.01 * fs))
+        n   = n_tot // win
+        env = 10 * np.log10(energy[:n * win].reshape(n, win).mean(1) + 1e-300)
+        tt  = (np.arange(n) + 0.5) * win
+        # noise: from crossing + 5..10 dB of decay later, at least last 10 %
+        nstart = int(min(cross + 10 / db_per_sample, 0.9 * n_tot))
+        noise  = energy[nstart:].mean()
+        ndb    = 10 * np.log10(noise + 1e-300)
+        # fit decay between -5 dB (re max) and noise + 10 dB
+        top = env.max()
+        sel = np.where((env < top - 5) & (env > ndb + 10) & (tt < cross))[0]
+        if len(sel) < 3:
+            break
+        slope, icpt = np.polyfit(tt[sel], env[sel], 1)
+        if slope >= 0:
+            break
+        new = int(np.clip((ndb - icpt) / slope, 1, n_tot))
+        if abs(new - cross) < 0.001 * fs:
+            cross = new
+            break
+        cross = new
+    return cross, noise, slope * fs
+
+
+def energy_decay_curve(rir: np.ndarray, fs: float = None,
+                       truncate: bool = True) -> tuple:
     """
     Schroeder backward integration → normalised EDC in dB.
-    Zero-guard prevents log(0) on silent tails.
+    With truncate=True (ISO 3382-1 §5.3.3): integrate only up to the
+    Lundeby crossing point and add the energy of the missing exponential tail.
+    Returns (edc_db, crossing_idx, noise_energy).
     """
-    energy    = rir ** 2
-    schroeder = np.cumsum(energy[::-1])[::-1]
-    schroeder = np.maximum(schroeder, 1e-20 * schroeder[0])
-    return 10.0 * np.log10(schroeder / schroeder[0])
+    energy = rir ** 2
+    n_tot  = len(energy)
+    if not truncate or fs is None:
+        sch = np.cumsum(energy[::-1])[::-1]
+        sch = np.maximum(sch, 1e-20 * sch[0])
+        return 10.0 * np.log10(sch / sch[0]), n_tot, energy[int(0.9 * n_tot):].mean()
+    cross, noise, slope_db_s = lundeby(energy, fs)
+    e   = energy[:cross]
+    sch = np.cumsum(e[::-1])[::-1]
+    if np.isfinite(slope_db_s) and slope_db_s < 0:
+        # energy of exponential continuation beyond the crossing point
+        tau   = -10 / (np.log(10) * slope_db_s)          # energy time constant (s)
+        e_end = energy[max(cross - int(0.02 * fs), 0):cross].mean()
+        sch   = sch + e_end * tau * fs
+    sch = np.maximum(sch, 1e-20 * sch[0])
+    return 10.0 * np.log10(sch / sch[0]), cross, noise
 
 
 def bandpass_filter(signal: np.ndarray, fc: float, fs: float,
-                    order: int = 6, fraction: int = 1) -> np.ndarray:
+                    order: int = 3, fraction: int = 1) -> np.ndarray:
     """Octave (fraction=1) or 1/3-octave (fraction=3) Butterworth bandpass."""
     factor = 2.0 ** (1.0 / (2 * fraction))
     fl, fh = fc / factor, fc * factor
@@ -103,10 +167,12 @@ def _fit_edc(edc: np.ndarray, fs: float,
     n = len(edc)
     t = np.arange(n) / fs
 
-    i_upper = int(np.argmin(np.abs(edc + db_start)))
-    i_lower = int(np.argmin(np.abs(edc + db_end)))
+    if edc.min() > -db_end:            # EDC never reaches the lower limit
+        return np.nan, np.nan, np.full(n, np.nan)
+    i_upper = int(np.argmax(edc <= -db_start))
+    i_lower = int(np.argmax(edc <= -db_end))
 
-    if i_lower <= i_upper:
+    if i_lower <= i_upper + 2:
         return np.nan, np.nan, np.full(n, np.nan)
 
     seg_t, seg_edc   = t[i_upper:i_lower], edc[i_upper:i_lower]
@@ -115,7 +181,7 @@ def _fit_edc(edc: np.ndarray, fs: float,
     if slope >= 0:
         return np.nan, np.nan, np.full(n, np.nan)
 
-    rt_sec   = (-60.0 - intercept) / slope
+    rt_sec   = -60.0 / slope              # ISO 3382: 60 dB / decay rate
     seg_fit  = slope * seg_t + intercept
     ss_res   = np.sum((seg_edc - seg_fit) ** 2)
     ss_tot   = np.sum((seg_edc - np.mean(seg_edc)) ** 2)
@@ -177,20 +243,30 @@ def rt(
 
     # ── align to direct sound once ────────────────────────────────────────────
     start       = get_direct_path_idx(rir)
-    rir_aligned = rir[start + 1:]
+    start       = max(start - int(0.001 * fs), 0)   # keep the onset (1 ms before peak)
+    rir_aligned = rir[start:]
 
     # ── broadband ─────────────────────────────────────────────────────────────
-    edc_broad              = energy_decay_curve(rir_aligned)
+    edc_broad, _, _        = energy_decay_curve(rir_aligned, fs)
     t_broad                = np.arange(len(edc_broad)) / fs
     rt_broad, _, fit_broad = _fit_edc(edc_broad, fs, db_start, db_end)
 
     # ── per band ──────────────────────────────────────────────────────────────
     rt_list, r_list, edc_list, fit_list = [], [], [], []
 
+    pnr_list = []
     for fc in bands:
-        filtered       = bandpass_filter(rir_aligned, fc, fs, fraction=fraction)
-        edc            = energy_decay_curve(filtered)
-        rv, r, fit     = _fit_edc(edc, fs, db_start, db_end)
+        # filter the whole RIR, time-reversed (filter ringing ends up before onset)
+        filtered       = bandpass_filter(rir[::-1], fc, fs, fraction=fraction)[::-1]
+        filtered       = filtered[start:]
+        edc, cross, noise = energy_decay_curve(filtered, fs)
+        # peak-to-noise ratio; ISO: lower fit limit must be >= 10 dB above noise
+        pnr            = 10 * np.log10(np.max(filtered ** 2) / max(noise, 1e-300))
+        pnr_list.append(pnr)
+        if pnr < db_end + 10:
+            rv, r, fit = np.nan, np.nan, np.full(len(edc), np.nan)
+        else:
+            rv, r, fit = _fit_edc(edc, fs, db_start, db_end)
         rt_list.append(rv)
         r_list.append(r)
         edc_list.append(edc)
@@ -198,6 +274,7 @@ def rt(
 
     rt_array = np.array(rt_list, dtype=float)
     r_array  = np.array(r_list,  dtype=float)
+    xi_array = 1000 * (1 - r_array ** 2)          # ISO 3382-2 non-linearity, per mille
     rt_mean  = float(np.nanmean(rt_array)) if np.any(np.isfinite(rt_array)) else np.nan
     mid_idx  = [i for i, f in enumerate(bands) if f in (500, 1000)]
     rt_mid   = float(np.nanmean(rt_array[mid_idx])) if mid_idx else np.nan
@@ -209,14 +286,15 @@ def rt(
     print("=" * 60)
     print(f"  {'Broadband':>16}   "
           f"{'N/A' if not np.isfinite(rt_broad) else f'{rt_broad:.3f}':>8}")
-    print(f"  {'Centre Freq (Hz)':>16}   {'RT (s)':>8}   {'r':>7}")
+    print(f"  {'Centre Freq (Hz)':>16}   {'RT (s)':>8}   {'r':>7}   {'xi (‰)':>7}   {'PNR dB':>6}")
     print("  " + "─" * 42)
-    for fc, rv, r in zip(bands, rt_array, r_array):
+    for fc, rv, r, xi, pnr in zip(bands, rt_array, r_array, xi_array, pnr_list):
         rt_str = f"{rv:.3f}" if np.isfinite(rv) else "   N/A"
         r_str  = f"{r:.4f}"  if np.isfinite(r)  else "   N/A"
-        print(f"  {fc:>16}   {rt_str:>8}   {r_str:>7}")
+        xi_str = f"{xi:.1f}" if np.isfinite(xi) else "   N/A"
+        flag   = "  <- curved decay" if np.isfinite(xi) and xi > 10 else ""
+        print(f"  {fc:>16}   {rt_str:>8}   {r_str:>7}   {xi_str:>7}   {pnr:6.1f}{flag}")
     print("  " + "─" * 42)
-    print(f"  {'Mean RT (all bands)':>22}   {rt_mean:.3f} s")
     print(f"  {'RT_mid (500 + 1 kHz)':>22}   {rt_mid:.3f} s")
     print("=" * 60)
 
@@ -288,6 +366,8 @@ def rt(
         "bands_hz":     bands,
         "rt_seconds":   rt_array.tolist(),
         "r_values":     r_array.tolist(),
+        "xi_permille":  xi_array.tolist(),
+        "pnr_db":       pnr_list,
         "rt_mean":      rt_mean,
         "rt_mid":       rt_mid,
     }
@@ -302,9 +382,9 @@ def edt(rir: np.ndarray, fs: int, plot: bool = False) -> float:
     rir   = np.asarray(rir, dtype=float)
     if rir.ndim > 1: rir = rir[:, 0]
     start = get_direct_path_idx(rir)
-    edc   = energy_decay_curve(rir[start + 1:])
+    edc, _, _ = energy_decay_curve(rir[max(start - int(0.001 * fs), 0):], fs)
     t     = np.arange(len(edc)) / fs
-    rv, _, fit = _fit_edc(edc, fs, 0, 10)
+    rv, _, fit = _fit_edc(edc, fs, 0.01, 10)
     if plot:
         fig, ax = plt.subplots(num=3, figsize=(10, 4))
         ax.plot(t, edc, color="k", label="EDC")

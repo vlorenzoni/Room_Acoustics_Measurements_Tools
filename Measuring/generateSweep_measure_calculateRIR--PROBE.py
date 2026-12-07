@@ -19,7 +19,7 @@ VOLUME = 1                       # Linear gain for the sweep signal (0.0 to 1.0)
 OFFSET = 9311                       # samples - MEASURED FROM CALIBRATION,  to be applied to the RIR to correct for latency of the whole mesuring system -- ONLY APPLIED IF THE CASUALITY PARAMETER IN THE RIR ESTIMATION FUNCTION IS SET TO TRUE, IF SET TO FALSE, THE RIR WILL BE ESTIMATED WITHOUT ANY TIME SHIFT AND  OFFSET, DEFAULT OFFSET  = 0 samples
 
 base_folder = Path(__file__).parent.parent
-position = "test_probe"
+position = "test_prob_with_lourdes"
 
 mic_channels = 6  # Number of microphones in the array
 mic_names = ['A', 'B', 'C', 'D', 'E', 'F']  # Names of the microphones

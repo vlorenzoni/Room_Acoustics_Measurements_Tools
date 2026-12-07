@@ -11,7 +11,7 @@ base_folder = Path(__file__).parent.parent
 print(base_folder)
 
 # ENTER. FULL PATH and FILE NAME of the RIR you want to analyze here:
-rir_file = "none"  
+rir_file = "/Users/apple/Library/CloudStorage/Dropbox/My_ESAT/Experiments/Measuring_Scripts/RIRs/pos_test_1mic/rir_20260512_154926.wav"  
 
 # Check if rir_file is defined and is a valid file path
 try:

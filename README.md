@@ -31,3 +31,8 @@ Ensure you have Python 3.10+ installed. Install the necessary processing librari
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+```
+
+## 🙏 Credits
+
+The Exponential Sine Sweep (Farina method) generation and deconvolution code in `lib/sweeps_methods.py` was originally implemented by **Hannes Rosseel** ([@hrosseel](https://github.com/hrosseel)) and is used under the MIT License (see the header of that file).

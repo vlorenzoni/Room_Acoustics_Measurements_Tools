@@ -1,6 +1,6 @@
 # %% Import libraries
 from lib.py_octave_band import octavefilter
-from lib import acoustics_original
+from lib import acoustics
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -32,13 +32,14 @@ class Measurement:
         Parameters are calculated for the broadband signal and for octave bands.
         """
         def calculator(rir, fs):
-            rt_20 = acoustics_original.rt(rir, fs, 60, db_start=5, db_end=25)
-            edt = acoustics_original.edt(rir, fs)
-            C80 = acoustics_original.clarity(rir, fs, 0.080)
-            D50 = acoustics_original.definition(rir, fs, 0.050)
-            Ts = acoustics_original.center_time(rir, fs)
+            # bands=[]: the signal passed in is already band-filtered (or broadband), so only the broadband T20 is needed
+            rt_20 = acoustics.rt(rir, fs, method="T20", bands=[], plot=False)["broadband_rt"]
+            edt = acoustics.edt(rir, fs)
+            C80 = acoustics.clarity(rir, fs, 0.080)
+            D50 = acoustics.definition(rir, fs, 0.050)
+            Ts = acoustics.center_time(rir, fs)
             E = 10 * np.log10(np.sum(rir ** 2))
-            drr = acoustics_original.direct_to_reverberant(rir, fs)
+            drr = acoustics.direct_to_reverberant(rir, fs)
             return rt_20, edt, C80, D50, Ts, E, drr
 
         broadband_params = []
