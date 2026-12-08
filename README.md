@@ -17,8 +17,10 @@ A suite of Python scripts designed for acoustic measurements, sweep generation, 
 - **`Recordings/` & `RIRs/`**: Local directories for data storage (configured in `.gitignore`)[cite: 3].
 
 ## Files in Measuring folder
-- **`generateSweep_measure_calculateRIR--singleMic.py/`**: Creates sweep play and record adn evaluate and stores RIR for one specified microphone.
-- **`generateSweep_measure_calculateRIR--PROBE.py`**: Creates sweep play and record adn evaluate and stores RIRs for all probe microphones.
+- **`generateSweep_measure_calculateRIR--singleMic.py`**: Plays a sweep, records one specified microphone, calculates and stores the RIR, and checks the data quality.
+- **`generateSweep_measure_calculateRIR--PROBE.py`**: The same for all six probe microphones at once.
+
+Both scripts have `N_REPETITIONS` at the top: `1` = one sweep, `3`–`8` = average that many sweeps (a warm-up sweep is added and disturbed repetitions are rejected; with the probe, a repetition disturbed on any mic is dropped for all mics). Averaged files are saved as `rir_avgN_<timestamp>.wav` / `rir_mic_<A-F>_avgN_<timestamp>.wav`, N = repetitions averaged.
 - **`calibration/`**: Used to evaluate the system audio delay between sending and recording the signal. Need to shortcut the system before measuring.
 
 

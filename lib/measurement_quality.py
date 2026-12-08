@@ -528,9 +528,8 @@ def recommend_actions(
     results:          list,
     t_sweep:          float,
     t_idle:           float,
-    n_averages:       int  = 1,
+    n_repetitions:    int  = 1,
     n_rejected:       int  = 0,
-    script:           str  = "single",
 ) -> list:
     """
     Print what to change before the next measurement, based on the results of
@@ -542,22 +541,17 @@ def recommend_actions(
     results          : list of {"mic", "recording", "rir"} dicts, as returned by
                        check_all(); "recording" or "rir" may be None
     t_sweep, t_idle  : sweep and idle length used, in seconds
-    n_averages       : N_AVERAGES setting: repetitions recorded for averaging (1 = single sweep)
-    n_rejected       : repetitions rejected as outliers (averaging script)
-    script           : which measurement script calls this, so the advice only
-                       names settings that exist in that script:
-                       "single"  - singleMic.py (one sweep; T_SWEEP, T_IDLE)
-                       "average" - singleMic_avg.py (N_AVERAGES; T_SWEEP and T_IDLE
-                                   follow from RT60_ESTIMATE)
-                       "probe"   - PROBE.py (one sweep per mic; no averaging script)
+    n_repetitions    : N_REPETITIONS setting (1 = single sweep, more = averaged)
+    n_rejected       : repetitions rejected because of a disturbance
+
+    The advice names the settings at the top of the measurement scripts:
+    T_SWEEP, T_IDLE and N_REPETITIONS.
 
     Returns
     -------
     list of suggestion strings (empty when no change is needed)
     """
-    if script not in ("single", "average", "probe"):
-        raise ValueError(f"script must be 'single', 'average' or 'probe', not {script!r}")
-    averaging = script == "average"
+    averaging = n_repetitions > 1
     advice = []
     recs = [(r["mic"], r["recording"]) for r in results if r.get("recording")]
     rirs = [(r["mic"], r["rir"]) for r in results if r.get("rir")]
@@ -602,10 +596,7 @@ def recommend_actions(
         pnr  = max(q["pnr_db"] for _, q in rirs)
         need = max(math.ceil(rt * min(pnr, 100) / 60 + NOISE_TAIL_S + 0.5), t_idle + 1)
         margin = max(q["decay_margin_db"] for _, q in not_done)
-        how = (f"Set RT60_ESTIMATE = {need - 1:.1f} at the top of the script (this makes the "
-               f"silence T_IDLE {need} s; now {t_idle} s)"
-               if averaging else
-               f"Set T_IDLE = {need} at the top of the script (now {t_idle} s)")
+        how = f"Set T_IDLE = {need} at the top of the script (now {t_idle} s)"
         advice.append(f"MAKE THE SILENCE AFTER EACH SWEEP LONGER — on {names(m for m, _ in not_done)} "
                       f"the room was still ringing (about {margin:.0f} dB) in the grey noise area of the plot "
                       f"'Room Impulse Response', so the noise, PNR and SNR values are not reliable yet. {how}.")
@@ -628,46 +619,41 @@ def recommend_actions(
         # Order: 1) longer sweep (and silence), 2) microphone gain, 3) more repetitions
         # (worth trying anyway), then speaker, room and T20.
         # Longer sweep: realistic, capped length
-        if averaging:
-            rt_now = t_sweep / 2
-            # RT60_ESTIMATE also sets the silence, so at most double it: otherwise all
-            # repetitions together take too long
-            t_new  = min(max(math.ceil(t_sweep * factor), t_sweep + 1), 2 * t_sweep, MAX_SWEEP_S)
-            if t_new > t_sweep:
-                gain = 10 * math.log10(t_new / t_sweep)
-                opts.append(f"Use a longer sweep: set RT60_ESTIMATE = {t_new / 2:g} (now {rt_now:g}; "
-                            f"the sweep lasts 2 × RT60_ESTIMATE, so {t_new:g} s instead of "
-                            f"{t_sweep:g} s) — about +{gain:.0f} dB.")
-        else:
-            t_new = min(max(math.ceil(t_sweep * factor), t_sweep + 1), MAX_SWEEP_S)
-            if t_new > t_sweep:
-                gain = 10 * math.log10(t_new / t_sweep)
-                opts.append(f"Use a longer sweep: set T_SWEEP = {t_new:g} (now {t_sweep:g} s) "
-                            f"— about +{gain:.0f} dB.")
+        # when averaging, every repetition gets longer, so at most double the sweep
+        cap   = min(2 * t_sweep, MAX_SWEEP_S) if averaging else MAX_SWEEP_S
+        t_new = min(max(math.ceil(t_sweep * factor), t_sweep + 1), cap)
+        if t_new > t_sweep:
+            gain = 10 * math.log10(t_new / t_sweep)
+            opts.append(f"Use a longer sweep: set T_SWEEP = {t_new:g} (now {t_sweep:g} s) "
+                        f"— about +{gain:.0f} dB.")
         if not_done:
             opts.append("Make the silence after each sweep longer as well (see above), so the "
                         "noise is measured after the sound has died out.")
         quiet = [(m, q) for m, q in recs if q["peak_db"] < PEAK_WARN_DBFS]
         if quiet:
-            up = max(TARGET_PEAK_DBFS - q["peak_db"] for _, q in quiet)
-            opts.append(f"Turn up the microphone gain by about {up:.0f} dB (to about "
-                        f"{TARGET_PEAK_DBFS} dBFS) and measure again — that alone may solve it.")
+            if len(recs) == 1:
+                up = TARGET_PEAK_DBFS - quiet[0][1]["peak_db"]
+                which = f"by about {up:.0f} dB"
+            else:                                   # several mics: name each one and its amount
+                which = "on " + ", ".join(f"{m} by about {TARGET_PEAK_DBFS - q['peak_db']:.0f} dB"
+                                          for m, q in quiet)
+            opts.append(f"Turn up the microphone gain {which} (to about {TARGET_PEAK_DBFS} dBFS) "
+                        f"and measure again — that alone may solve it.")
         # Repetitions: worth trying anyway, never more than MAX_REPETITIONS
         if averaging:
-            n_kept = max(n_averages - n_rejected, 1)
+            n_kept = max(n_repetitions - n_rejected, 1)
             n_need = math.ceil(n_kept * factor) + n_rejected
             n_new  = min(n_need, MAX_REPETITIONS)
-            if n_new > n_averages:
+            if n_new > n_repetitions:
                 gain = 10 * math.log10((n_new - n_rejected) / n_kept)
                 enough = "" if n_need <= MAX_REPETITIONS else \
                          " Not enough on its own: combine it with the options above."
-                opts.append(f"Also worth trying: set N_AVERAGES = {n_new} "
-                            f"(now {n_averages}) — about +{gain:.0f} dB.{enough}")
-        elif script == "single":
+                opts.append(f"Also worth trying: set N_REPETITIONS = {n_new} "
+                            f"(now {n_repetitions}) — about +{gain:.0f} dB.{enough}")
+        else:
             n_new = min(max(math.ceil(factor), 3), 5)
-            opts.append(f"Also worth trying: average {n_new} sweeps with "
-                        f"generateSweep_measure_calculateRIR--singleMic_avg.py (N_AVERAGES = {n_new}) "
-                        f"— about +{10 * math.log10(n_new):.0f} dB.")
+            opts.append(f"Also worth trying: average several sweeps, set N_REPETITIONS = {n_new} "
+                        f"(now 1) — about +{10 * math.log10(n_new):.0f} dB.")
         opts.append("Make the speaker louder (VOLUME or the amplifier), as long as the recording "
                     "does not clip (loudest moment below about -6 dBFS).")
         opts.append("Make the room quieter: switch off ventilation, fans and computers nearby, "
@@ -704,7 +690,7 @@ def recommend_actions(
     # ── averaging: many repetitions rejected ─────────────────────────────────
     if n_rejected:
         were = "was" if n_rejected == 1 else "were"
-        advice.append(f"THE ROOM WAS NOISY — {n_rejected} of the {n_averages} repetitions {were} thrown away "
+        advice.append(f"THE ROOM WAS NOISY — {n_rejected} of the {n_repetitions} repetitions {were} thrown away "
                       f"because of a disturbance (a door, footsteps, talking …). Wait for a quieter "
                       f"moment or remove the noise source, then measure again.")
 
