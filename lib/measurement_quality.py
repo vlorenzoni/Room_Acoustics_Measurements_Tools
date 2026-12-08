@@ -488,7 +488,7 @@ def check_folder(
     Simplest usage — just give the folder name:
 
         from lib.measurement_quality import check_folder
-        check_folder("recordings/pos_test_probe", sweep, SAMPLE_RATE, T_SWEEP, T_IDLE)
+        check_folder("Recordings/pos_test_probe", sweep, SAMPLE_RATE, T_SWEEP, T_IDLE)
 
     Parameters
     ----------
@@ -512,7 +512,7 @@ def check_folder(
 
     # ── find recording and RIR files ─────────────────────────────────────────
     # try standard subfolder layout first
-    rec_folder = folder / "recordings" if (folder / "recordings").exists() else folder
+    rec_folder = folder / "Recordings" if (folder / "Recordings").exists() else folder
     rir_folder = folder / "RIRs"       if (folder / "RIRs").exists()       else folder
 
     rec_files = sorted(rec_folder.glob(rec_pattern))

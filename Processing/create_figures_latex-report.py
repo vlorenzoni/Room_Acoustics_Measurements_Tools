@@ -104,7 +104,7 @@ def load_measurements(folder, measurement_prefix, microphone_identifier):
 # %% Load configuration
 
 
-folder = Path("/Users/apple/Library/CloudStorage/Dropbox/My_ESAT/Experiments/Measuring_tests/RIRs/")
+folder = Path(__file__).resolve().parents[1] / "RIRs"
 measurement_prefix = ["pos_test_probe","pos_test_mic"] # ["A1","A2","A3","B1","B2","B3","C1","D2"] # indicate positions here
 microphone_identifier = ["E"] # top microphone of the probe
 

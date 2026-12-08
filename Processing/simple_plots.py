@@ -39,7 +39,7 @@ print(base_folder)
 # plt.grid()
 
 #plot measured sweep and spectrogram on the same figure
-recordeing_file = "/Users/apple/Downloads/mic_E_20250126_142624.wav"
+recordeing_file = base_folder / "Recordings" / "pos_test_prob_with_lourdes" / "mic_E_20261028_172428.wav"
 recording, fs = sf.read(recordeing_file)  # Read the recording from the file 
 
 plt.figure(figsize=(12, 6))

@@ -51,7 +51,7 @@ sd.wait()
 # Save the recording
 for mic_idx in range(mic_channels):
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    recording_folder = base_folder / "recordings" / f"pos_{position}"
+    recording_folder = base_folder / "Recordings" / f"pos_{position}"
     # Create the folder if it does not exist
     if not recording_folder.exists():
         recording_folder.mkdir(parents=True, exist_ok=True)

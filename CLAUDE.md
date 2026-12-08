@@ -23,6 +23,8 @@ PYTHONPATH=. python Processing/simple_plots.py
 
 The virtual environment is at `.venv/` (Python 3.14). The `.env` file is present but its contents are private — do not read it.
 
+**File access scope:** only look at files in this repository, its subfolders, and the folders above it. Do not read or search anywhere else on the computer (e.g. `~/Downloads`, `/opt`, `/tmp`, system folders). If a script references a path outside that scope, report it instead of inspecting it. Run test scripts from the repo root, not from a temp folder.
+
 There is no test suite, linter, or build step. Measurement scripts require the physical audio interface; changes to `lib/` can only be sanity-checked by running a Processing script on existing WAVs in `RIRs/` / `Recordings/`.
 
 ## Architecture overview
