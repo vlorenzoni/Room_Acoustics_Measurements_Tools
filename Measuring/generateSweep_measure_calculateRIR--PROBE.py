@@ -112,5 +112,5 @@ plt.xlim(0, len(rir))
 plt.grid()
 
 ## Advice for the next measurement (printed before the plot windows open)
-recommend_actions(results, T_SWEEP, T_IDLE)
+recommend_actions(results, T_SWEEP, T_IDLE, script="probe")
 plt.show()

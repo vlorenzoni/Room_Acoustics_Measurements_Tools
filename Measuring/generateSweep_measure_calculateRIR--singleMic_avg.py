@@ -237,6 +237,7 @@ for sweep_n, dev, status in rejection_log:
 n_rejected = len(slices) - len(clean_slices)
 if n_rejected > 0:
     print(f"  ⚠️  {n_rejected} of the {len(slices)} repetitions {'was' if n_rejected == 1 else 'were'} rejected.")
+    print("      Look at the plot 'Per-repetition spectrograms' (red title = rejected) to see the disturbance.")
 print(f"  The {len(clean_slices)} good repetitions are averaged.\n")
 
 if len(clean_slices) < MIN_CLEAN:
@@ -255,7 +256,7 @@ averaged_recording = np.mean(clean_slices, axis=0)  # clean slices only — used
 timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 recording_folder = base_folder / "Recordings" / f"pos_{position}"
 recording_folder.mkdir(parents=True, exist_ok=True)
-recording_file_path = recording_folder / f"recording_{timestamp}.wav"
+recording_file_path = recording_folder / f"recording_avg{len(clean_slices)}_{timestamp}.wav"   # avgN = N repetitions averaged
 print(recording_file_path)
 sf.write(recording_file_path, averaged_recording, SAMPLE_RATE, subtype="FLOAT")
 
@@ -269,7 +270,7 @@ rir = swp.ess_parse_farina(
 
 rir_folder = base_folder / "RIRs" / f"pos_{position}"
 rir_folder.mkdir(parents=True, exist_ok=True)
-rir_file_path = rir_folder / f"rir_{timestamp}.wav"
+rir_file_path = rir_folder / f"rir_avg{len(clean_slices)}_{timestamp}.wav"   # avgN = N repetitions averaged
 print(rir_file_path)
 sf.write(rir_file_path, rir, SAMPLE_RATE, subtype="FLOAT")  # FLOAT: RIR peak can exceed 1.0; default PCM_16 would clip it
 
@@ -344,5 +345,5 @@ mic_label = f"ch{mic_channel}"
 rec_q = check_recording(recording_raw, sweep, SAMPLE_RATE, T_SWEEP, T_IDLE, mic_name=mic_label, plot=False)
 rir_q = check_rir(rir, SAMPLE_RATE, mic_name=f"{mic_label} (averaged)")
 recommend_actions([{"mic": mic_label, "recording": rec_q, "rir": rir_q}], T_SWEEP, T_IDLE,
-                  n_averages=N_AVERAGES, n_rejected=n_rejected, averaging_script=True)
+                  n_averages=N_AVERAGES, n_rejected=n_rejected, script="average")
 plt.show()
