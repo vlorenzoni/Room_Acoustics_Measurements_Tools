@@ -6,7 +6,7 @@ import datetime
 from scipy.signal import fftconvolve
 from lib import sweeps_methods as swp
 import matplotlib.pyplot as plt
-from lib.measurement_quality import check_recording, check_rir
+from lib.measurement_quality import check_recording, check_rir, recommend_actions
 
 
 SAMPLE_RATE = 48000                 # Hz    - sample rate for audio playback
@@ -49,6 +49,7 @@ sd.wait()
 
 
 # Save the recording
+results = []
 for mic_idx in range(mic_channels):
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     recording_folder = base_folder / "Recordings" / f"pos_{position}"
@@ -59,7 +60,7 @@ for mic_idx in range(mic_channels):
     mic_file_name = recording_folder / f"mic_{mic_names[mic_idx]}_{timestamp}.wav"
     print(mic_file_name)     
     
-    sf.write(mic_file_name, recording[:, mic_idx].astype(np.float32), SAMPLE_RATE)
+    sf.write(mic_file_name, recording[:, mic_idx].astype(np.float32), SAMPLE_RATE, subtype="FLOAT")
     
     rir = swp.ess_parse_farina(
         recording[:, mic_idx], inverse, T_SWEEP, T_IDLE, SAMPLE_RATE, offset=OFFSET, causality=True
@@ -72,12 +73,13 @@ for mic_idx in range(mic_channels):
     rir_file_name = rir_folder / f"rir_mic_{mic_names[mic_idx]}_{timestamp}.wav"
     print(rir_file_name)
 
-    sf.write(rir_file_name, rir.astype(np.float32),SAMPLE_RATE)   
+    sf.write(rir_file_name, rir.astype(np.float32), SAMPLE_RATE, subtype="FLOAT")  # FLOAT: RIR peak can exceed 1.0; default PCM_16 would clip it
     
     ## Enable recording and RIRs checks per microphone
 
-    check_recording(recording[:, 0], sweep, SAMPLE_RATE, T_SWEEP, T_IDLE, mic_name=mic_names[mic_idx])
-    check_rir(rir, SAMPLE_RATE, mic_name=mic_names[mic_idx])  
+    rec_q = check_recording(recording[:, mic_idx], sweep, SAMPLE_RATE, T_SWEEP, T_IDLE, mic_name=mic_names[mic_idx])
+    rir_q = check_rir(rir, SAMPLE_RATE, mic_name=mic_names[mic_idx])
+    results.append({"mic": mic_names[mic_idx], "recording": rec_q, "rir": rir_q})
 
 
 
@@ -108,4 +110,7 @@ plt.xlabel("Sample Index")
 plt.ylabel("Amplitude")
 plt.xlim(0, len(rir))
 plt.grid()
+
+## Advice for the next measurement (printed before the plot windows open)
+recommend_actions(results, T_SWEEP, T_IDLE)
 plt.show()

@@ -6,7 +6,7 @@ from pathlib import Path
 import datetime
 from lib import sweeps_methods as swp
 import matplotlib.pyplot as plt
-from lib.measurement_quality import check_folder
+from lib.measurement_quality import check_recording, check_rir, recommend_actions
 
 # ---------------------------------------------------------------------------
 # ROOM & MEASUREMENT PARAMETERS
@@ -62,14 +62,14 @@ OUTLIER_THRESHOLD_DB = 2.0          # dB  - global: repetitions whose total ener
                                     #       Tighter than 3 dB because noise during the sweep
                                     #       smears across the entire RIR after deconvolution.
                                     #       This is the primary defence against sweep contamination.
-LOCAL_TRANSIENT_DB   = 10.0         # dB  - local: peak window energy above the local median,
-                                    #       checked on the IDLE (silence) portion ONLY.
-                                    #       The sweep portion cannot use a local median reference
-                                    #       because the ESS spectral tilt means low-frequency
-                                    #       windows always have far more energy than high-frequency
-                                    #       ones — the local median is not flat and any threshold
-                                    #       produces false positives on perfectly clean sweeps.
-                                    #       Sweep contamination is caught by the tighter global check.
+LOCAL_TRANSIENT_DB   = 10.0         # dB  - local: a window of the IDLE portion is flagged when its
+                                    #       energy exceeds the same window in the other repetitions
+                                    #       (their median) by more than this. The end of the sweep
+                                    #       (shifted into the idle by the system latency) and the
+                                    #       reverberant decay repeat identically in every repetition,
+                                    #       so only one-off events (door slam, footstep) stand out.
+                                    #       Comparing against the median of the same slice instead
+                                    #       would flag that decay on every clean sweep at good SNR.
                                     #       Idle transients only corrupt the RIR tail; direct sound
                                     #       and early reflections are unaffected.
 LOCAL_WINDOW_SEC     = 0.5          # sec - sliding window length for local transient check.
@@ -186,16 +186,24 @@ if len(slices) < MIN_CLEAN:
 #              Threshold is tight (2 dB) because sweep contamination smears
 #              across the entire RIR after deconvolution.
 #
-#   Stage 2 — local sliding-window on IDLE portion only:
+#   Stage 2 — sliding windows on the IDLE portion, each compared with the
+#              same window in the other repetitions (median across slices):
 #              catches short transients (door slam, footstep) that do not move
-#              global energy enough for Stage 1. Idle-only because the ESS
-#              spectral tilt makes local median an invalid reference on the
-#              sweep portion — it always fires false positives on clean sweeps.
+#              global energy enough for Stage 1. Everything that repeats in
+#              every slice (sweep end shifted by latency, reverberant decay)
+#              cancels out of the comparison.
 #              Idle transients only corrupt the RIR tail, not direct sound.
 # ---------------------------------------------------------------------------
 window_len = int(LOCAL_WINDOW_SEC * SAMPLE_RATE)
 energies   = np.array([np.sum(s ** 2) for s in slices])
 median_e   = np.median(energies)
+
+idle_window_starts = range(0, idle_len - window_len + 1, window_len // 2)
+idle_energies = np.array([
+    [np.sum(s[sweep_len + j : sweep_len + j + window_len] ** 2) for j in idle_window_starts]
+    for s in slices
+])
+idle_reference = np.median(idle_energies, axis=0)   # per-window energy of a typical repetition
 
 # Print raw energies first so the user can diagnose threshold issues
 # without having to add debug prints manually.
@@ -216,19 +224,13 @@ for i, (s, e) in enumerate(zip(slices, energies)):
         rejection_log.append((i + 1, global_dev_db, "REJECTED – global energy"))
         continue
 
-    # Stage 2: local transient in IDLE portion only
-    idle_portion = s[sweep_len:]
-    local_e = np.array([
-        np.sum(idle_portion[j : j + window_len] ** 2)
-        for j in range(0, len(idle_portion) - window_len, window_len // 2)
-    ])
-    if len(local_e) > 0:
-        idle_peak_db = float((10 * np.log10(local_e / (np.median(local_e) + 1e-30) + 1e-30)).max())
-        if idle_peak_db > LOCAL_TRANSIENT_DB:
-            rejection_log.append((i + 1, global_dev_db,
-                                  f"REJECTED – transient in IDLE ({idle_peak_db:.1f} dB) "
-                                  f"— corrupts RIR tail only"))
-            continue
+    # Stage 2: transient in IDLE portion, relative to the other repetitions
+    idle_peak_db = float(np.max(10 * np.log10((idle_energies[i] + 1e-30) / (idle_reference + 1e-30))))
+    if idle_peak_db > LOCAL_TRANSIENT_DB:
+        rejection_log.append((i + 1, global_dev_db,
+                              f"REJECTED – transient in IDLE ({idle_peak_db:.1f} dB) "
+                              f"— corrupts RIR tail only"))
+        continue
 
     clean_slices.append(s)
     rejection_log.append((i + 1, global_dev_db, "OK"))
@@ -259,7 +261,7 @@ recording_folder = base_folder / "Recordings" / f"pos_{position}"
 recording_folder.mkdir(parents=True, exist_ok=True)
 recording_file_path = recording_folder / f"recording_{timestamp}.wav"
 print(recording_file_path)
-sf.write(recording_file_path, averaged_recording, SAMPLE_RATE)
+sf.write(recording_file_path, averaged_recording, SAMPLE_RATE, subtype="FLOAT")
 
 # ---------------------------------------------------------------------------
 # Deconvolve once on the averaged signal
@@ -273,7 +275,7 @@ rir_folder = base_folder / "RIRs" / f"pos_{position}"
 rir_folder.mkdir(parents=True, exist_ok=True)
 rir_file_path = rir_folder / f"rir_{timestamp}.wav"
 print(rir_file_path)
-sf.write(rir_file_path, rir, SAMPLE_RATE)
+sf.write(rir_file_path, rir, SAMPLE_RATE, subtype="FLOAT")  # FLOAT: RIR peak can exceed 1.0; default PCM_16 would clip it
 
 # ---------------------------------------------------------------------------
 # Diagnostics — Figure 1: per-repetition energy bar chart
@@ -335,4 +337,15 @@ plt.xlim(0, len(rir))
 plt.grid()
 plt.tight_layout()
 
+# ---------------------------------------------------------------------------
+# Data quality: input level of the raw recording, then the averaged RIR
+# (spectrogram, SNR/PNR with noise from the last second, decay curves per
+# octave band), and advice for the next measurement — printed before the
+# plot windows open
+# ---------------------------------------------------------------------------
+mic_label = f"ch{mic_channel}"
+rec_q = check_recording(recording_raw, sweep, SAMPLE_RATE, T_SWEEP, T_IDLE, mic_name=mic_label, plot=False)
+rir_q = check_rir(rir, SAMPLE_RATE, mic_name=f"{mic_label} (averaged)")
+recommend_actions([{"mic": mic_label, "recording": rec_q, "rir": rir_q}], T_SWEEP, T_IDLE,
+                  n_averages=len(clean_slices), n_rejected=n_rejected, averaging_script=True)
 plt.show()

@@ -36,27 +36,36 @@ Functions
     check_recording(rec, sweep, fs, t_sweep, t_idle, mic_name, plot)
         → checks the raw microphone recording (clipping, SNR, sweep presence)
 
-    check_rir(rir, fs, mic_name, plot)
-        → checks the deconvolved RIR (SNR, direct path, truncation, tail)
+    check_rir(rir, fs, mic_name, plot, noise_tail_s)
+        → checks the deconvolved RIR: SNR and PNR with the noise level from the
+          last second, PNR per octave band, decay complete, pre-ringing; plots a
+          spectrogram for noise artefacts and the decay curves per octave band
 
     check_all(recording, rirs, mic_names, sweep, fs, t_sweep, t_idle, plot)
         → runs both checks on every channel and prints a summary table
 """
 
+import math
+import textwrap
 import warnings
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.signal import find_peaks
+from lib.acoustics import OCTAVE_BANDS_HZ, bandpass_filter, energy_decay_curve
 
 
 # ── thresholds (adjust to your setup) ────────────────────────────────────────
 
 CLIP_THRESHOLD       = 0.99    # fraction of full scale — above = clipping
-SNR_GOOD_DB          = 50      # minimum acceptable SNR (dB)
+SNR_GOOD_DB          = 50      # minimum acceptable recording SNR (dB)
 SNR_WARN_DB          = 35      # below this → warning
 PEAK_GOOD_DBFS       = -6      # recording peak should be below this
 PEAK_WARN_DBFS       = -20     # below this the recording may be too quiet
-TRUNCATION_MARGIN_DB = 6       # if RIR end is this many dB above noise → truncated
+TRUNCATION_MARGIN_DB = 6       # decay this many dB above noise when the noise window starts → not decayed
+NOISE_TAIL_S         = 1.0     # s  - RIR noise level for SNR/PNR is taken from the last second of the RIR
+PNR_GOOD_DB          = 45      # dB - enough decay range for T30 (35 dB fit range + 10 dB above noise)
+PNR_WARN_DB          = 35      # dB - enough for T20 only (25 dB fit range + 10 dB above noise)
+TARGET_PEAK_DBFS     = -12     # dBFS - recording peak to aim for when the advice suggests a gain change
 
 
 # ── internal helpers ──────────────────────────────────────────────────────────
@@ -175,8 +184,13 @@ def check_recording(
     print(f"\n{'═'*54}")
     print(f"  Recording quality — {label}")
     print(f"{'═'*54}")
-    print(f"  Peak level    : {peak:>7.1f} dBFS  "
-          f"{_flag(peak, PEAK_GOOD_DBFS, PEAK_WARN_DBFS, higher_is_better=False)}")
+    if peak > PEAK_GOOD_DBFS:
+        peak_flag = "⚠️  (close to clipping)"
+    elif peak < PEAK_WARN_DBFS:
+        peak_flag = "⚠️  (too quiet — raise the microphone gain)"
+    else:
+        peak_flag = "✅"
+    print(f"  Peak level    : {peak:>7.1f} dBFS  {peak_flag}")
     print(f"  Noise floor   : {noise_floor:>7.1f} dBFS")
     print(f"  SNR           : {snr:>7.1f} dB    "
           f"{_flag(snr, SNR_GOOD_DB, SNR_WARN_DB)}")
@@ -241,69 +255,87 @@ def _plot_recording(rec, sweep, fs, label, lag, t_sweep, t_idle):
     ax.set_title("Spectrogram")
     ax.set_xlim(0, t[-1])
 
-    plt.show()
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  2. RIR quality check
 # ══════════════════════════════════════════════════════════════════════════════
 
 def check_rir(
-    rir:      np.ndarray,
-    fs:       int,
-    mic_name: str  = "",
-    plot:     bool = True,
+    rir:          np.ndarray,
+    fs:           int,
+    mic_name:     str   = "",
+    plot:         bool  = True,
+    noise_tail_s: float = NOISE_TAIL_S,
 ) -> dict:
     """
     Quality checks on a deconvolved Room Impulse Response.
 
     Checks
     ------
-    - SNR: peak vs noise floor (last 10 % of file)
-    - Direct sound: position and level of the main peak
-    - Tail truncation: is the reverb still active at the end of the file?
+    - Noise level: mean power of the last `noise_tail_s` seconds of the RIR
+    - PNR: peak power of the RIR / noise power
+    - SNR: mean power from the direct sound to the start of the noise window / noise power
+    - PNR per octave band: T30 needs >= 45 dB, T20 >= 35 dB in every band used
+    - Decay complete: has the decay reached the noise before the noise window starts?
+      If not, the noise estimate includes decay and T_IDLE is too short.
     - Pre-ringing: significant energy before the direct sound (deconv artefact)
     - EDC shape: Schroeder curve and rough RT60 estimate
 
     Parameters
     ----------
-    rir      : 1-D deconvolved room impulse response
-    fs       : sample rate in Hz
-    mic_name : label for the report
-    plot     : if True, show waveform + EDC + estimated RT
+    rir          : 1-D deconvolved room impulse response
+    fs           : sample rate in Hz
+    mic_name     : label for the report
+    plot         : if True, show waveform + spectrogram + EDC, and decay curves per octave band
+    noise_tail_s : length in seconds of the noise window at the end of the RIR
 
     Returns
     -------
-    dict with keys: peak_db, noise_floor_db, snr_db, direct_idx,
-                    direct_time_ms, truncated, pre_ringing_db,
+    dict with keys: peak_db, noise_floor_db, pnr_db, snr_db, band_pnr_db,
+                    direct_idx, direct_time_ms, truncated, pre_ringing_db,
                     rt60_estimate_s, passed
     """
     label = f"Mic {mic_name}" if mic_name else "RIR"
     rir   = np.asarray(rir, dtype=float)
     n     = len(rir)
 
-    # ── peak / direct sound ───────────────────────────────────────────────────
-    direct_idx  = int(np.argmax(np.abs(rir)))
-    peak        = _peak_db(rir)
-    noise_floor = _noise_floor_db(rir, tail_fraction=0.10)
-    snr         = peak - noise_floor
+    # ── noise level from the last second ──────────────────────────────────────
+    noise_len   = min(int(noise_tail_s * fs), n // 2)
+    noise_start = n - noise_len
+    noise_power = np.mean(rir[noise_start:] ** 2) + 1e-30
+    noise_floor = 10 * np.log10(noise_power)
+
+    # ── peak / direct sound, PNR and SNR ──────────────────────────────────────
+    direct_idx   = int(np.argmax(np.abs(rir)))
+    peak         = _peak_db(rir)
+    pnr          = 10 * np.log10(np.max(rir ** 2) / noise_power)
+    signal_power = np.mean(rir[direct_idx:noise_start] ** 2) if noise_start > direct_idx else noise_power
+    snr          = 10 * np.log10(signal_power / noise_power)
 
     # ── pre-ringing: energy in first half before direct sound ─────────────────
-    pre_region  = rir[:max(1, direct_idx - int(0.001 * fs))]  # exclude 1ms before peak
+    pre_region  = rir[:max(0, direct_idx - int(0.001 * fs))]  # exclude 1ms before peak
     pre_ringing = _peak_db(pre_region) if len(pre_region) > 0 else -120.0
     pre_ringing_rel = pre_ringing - peak   # should be << 0 for a clean RIR
 
-    # ── tail truncation ───────────────────────────────────────────────────────
-    tail_level     = _rms_db(rir[int(0.90 * n):])
-    end_margin     = tail_level - noise_floor
+    # ── decay complete before the noise window? ───────────────────────────────
+    pre_noise      = rir[max(direct_idx, noise_start - int(0.1 * fs)):noise_start]
+    end_margin     = _rms_db(pre_noise) - noise_floor if len(pre_noise) else 0.0
     truncated      = end_margin > TRUNCATION_MARGIN_DB
 
-    # ── rough RT60 via Schroeder ───────────────────────────────────────────────
-    rir_post       = rir[direct_idx:]
-    energy         = rir_post ** 2
-    schroeder      = np.cumsum(energy[::-1])[::-1]
-    schroeder      = np.maximum(schroeder, 1e-20 * schroeder[0])
-    edc            = 10 * np.log10(schroeder / schroeder[0])
+    # ── per octave band: PNR (same noise window) and decay curve ──────────────
+    onset    = max(direct_idx - int(0.001 * fs), 0)
+    band_pnr = {}
+    band_edc = {}
+    for fc in OCTAVE_BANDS_HZ:
+        x = bandpass_filter(rir[::-1], fc, fs)[::-1]   # time-reversed: filter ringing ends up before onset
+        if not np.any(x):
+            continue                                    # band above Nyquist
+        band_noise    = np.mean(x[noise_start:] ** 2) + 1e-30
+        band_pnr[fc]  = 10 * np.log10(np.max(x[onset:] ** 2) / band_noise)
+        band_edc[fc], _, _ = energy_decay_curve(x[onset:], fs)
+
+    # ── rough RT60 via Schroeder (noise-compensated, as for the band curves) ──
+    edc, _, _      = energy_decay_curve(rir[direct_idx:], fs)
     t_edc          = np.arange(len(edc)) / fs
 
     i5  = np.where(edc <= -5)[0]
@@ -314,63 +346,84 @@ def check_rir(
     print(f"\n{'═'*54}")
     print(f"  RIR quality — {label}")
     print(f"{'═'*54}")
-    print(f"  Peak level    : {peak:>7.1f} dBFS")
-    print(f"  Noise floor   : {noise_floor:>7.1f} dBFS")
-    print(f"  SNR           : {snr:>7.1f} dB    "
-          f"{_flag(snr, SNR_GOOD_DB, SNR_WARN_DB)}")
+    print(f"  Peak level    : {peak:>7.1f} dB")
+    print(f"  Noise level   : {noise_floor:>7.1f} dB    (last {noise_len/fs:.1f} s of the RIR)")
+    print(f"  PNR           : {pnr:>7.1f} dB    "
+          f"{_flag(pnr, PNR_GOOD_DB, PNR_WARN_DB)}  (peak power / noise power)")
+    print(f"  SNR           : {snr:>7.1f} dB        (mean power direct sound → noise window / noise power)")
+    band_str = "  ".join(f"{fc}:{v:.0f}{'' if v >= PNR_GOOD_DB else '⚠️'}" for fc, v in band_pnr.items())
+    print(f"  PNR per band  : {band_str}")
+    print(f"                  (dB; T30 needs ≥{PNR_GOOD_DB}, T20 ≥{PNR_WARN_DB} — ⚠️ = below {PNR_GOOD_DB})")
     print(f"  Direct sound  : sample {direct_idx}  "
           f"({direct_idx/fs*1000:.1f} ms)")
     print(f"  Pre-ringing   : {pre_ringing_rel:>+.1f} dB rel. peak  "
           f"{'✅' if pre_ringing_rel < -40 else '⚠️  (check deconv)'}")
-    print(f"  Tail truncated: {'YES ⚠️  (end margin ' + f'{end_margin:+.1f} dB)' if truncated else 'no ✅'}")
+    print(f"  Decay done    : {'NO ⚠️  (' + f'{end_margin:+.1f} dB above noise when the noise window starts — increase T_IDLE)' if truncated else 'yes ✅  (reaches noise before the noise window)'}")
     if np.isfinite(rt60):
         print(f"  RT60 estimate : {rt60:.2f} s  (T20 extrapolation)")
     else:
         print(f"  RT60 estimate : N/A  (insufficient SNR for T20)")
     print(f"  RIR length    : {n/fs:.2f} s")
 
-    passed = (snr >= SNR_WARN_DB) and (not truncated) and (pre_ringing_rel < -30)
+    passed = (pnr >= PNR_WARN_DB) and (not truncated) and (pre_ringing_rel < -30)
     print(f"  Overall       : {'✅ PASS' if passed else '⚠️  REVIEW NEEDED'}")
     print(f"{'═'*54}")
 
     if plot:
-        _plot_rir(rir, edc, t_edc, direct_idx, rt60, fs, label, noise_floor)
+        _plot_rir(rir, edc, t_edc, direct_idx, rt60, fs, label,
+                  noise_start, band_edc, band_pnr)
 
     return {
         "peak_db":          peak,
         "noise_floor_db":   noise_floor,
+        "pnr_db":           pnr,
         "snr_db":           snr,
+        "band_pnr_db":      band_pnr,
         "direct_idx":       direct_idx,
         "direct_time_ms":   direct_idx / fs * 1000,
         "truncated":        truncated,
+        "decay_margin_db":  end_margin,
         "pre_ringing_db":   pre_ringing_rel,
         "rt60_estimate_s":  rt60,
         "passed":           passed,
     }
 
 
-def _plot_rir(rir, edc, t_edc, direct_idx, rt60, fs, label, noise_floor):
+def _plot_rir(rir, edc, t_edc, direct_idx, rt60, fs, label,
+              noise_start, band_edc, band_pnr):
     n  = len(rir)
     t  = np.arange(n) / fs
 
-    fig, axes = plt.subplots(2, 1, figsize=(13, 7), constrained_layout=True)
+    fig, axes = plt.subplots(3, 1, figsize=(13, 10), constrained_layout=True)
     fig.suptitle(f"RIR quality — {label}", fontsize=12)
 
     # waveform
     ax = axes[0]
     ax.plot(t, rir, color="#2196F3", lw=0.5)
     ax.axvline(direct_idx / fs, color="r", lw=1.2, ls="--", label="Direct sound")
+    ax.axvspan(noise_start / fs, t[-1], color="#888", alpha=0.2,
+               label=f"Noise window (last {(n - noise_start) / fs:.1f} s)")
     ax.set_ylabel("Amplitude")
     ax.set_title("Room Impulse Response")
     ax.set_xlim(0, t[-1])
     ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3)
 
-    # EDC
+    # spectrogram — for manual inspection of noise artefacts
     ax = axes[1]
-    ax.plot(t_edc, edc, color="#4CAF50", lw=1.2, label="EDC (Schroeder)")
-    ax.axhline(noise_floor - 20 * np.log10(np.max(np.abs(rir)) + 1e-12),
-               color="#888", lw=0.8, ls=":", label="Noise floor (approx)")
+    spec, _, _, im = ax.specgram(rir, Fs=fs, NFFT=1024, noverlap=768, cmap="inferno")
+    top = 10 * np.log10(spec.max() + 1e-30)
+    im.set_clim(top - 100, top)
+    fig.colorbar(im, ax=ax, label="dB")
+    ax.axvline(noise_start / fs, color="w", lw=0.8, ls="--")
+    ax.set_title("Spectrogram — inspect for noise artefacts "
+                 "(horizontal lines = hum / tonal noise, vertical streaks = clicks / transients)")
+    ax.set_ylabel("Frequency (Hz)")
+    ax.set_xlim(0, t[-1])
+
+    # EDC
+    ax = axes[2]
+    ax.plot(t_edc, edc, color="#4CAF50", lw=1.2, label="EDC (Schroeder, noise-compensated)")
     ax.axhline(-60, color="r", lw=0.8, ls="--", label="−60 dB")
     if np.isfinite(rt60):
         ax.axvline(rt60, color="orange", lw=1.2, ls="--",
@@ -383,7 +436,26 @@ def _plot_rir(rir, edc, t_edc, direct_idx, rt60, fs, label, noise_floor):
     ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3)
 
-    plt.show()
+    # decay curves per octave band (Lundeby-compensated, as used for RT)
+    fig2, axes2 = plt.subplots(2, 4, figsize=(16, 7), constrained_layout=True)
+    fig2.suptitle(f"Decay curves per octave band — {label}  "
+                  f"(T30 fit range −5…−35 dB; red title = PNR < {PNR_GOOD_DB} dB)", fontsize=12)
+    axes2 = axes2.flatten()
+    for ax, (fc, band_curve) in zip(axes2, band_edc.items()):
+        tb = np.arange(len(band_curve)) / fs
+        ax.plot(tb, band_curve, color="#2196F3", lw=1.2)
+        ax.axhspan(-35, -5, color="#4CAF50", alpha=0.08)
+        ax.axhline(-60, color="#888", lw=0.8, ls=":")
+        ax.set_title(f"{fc} Hz — PNR {band_pnr[fc]:.0f} dB", fontsize=9,
+                     color="black" if band_pnr[fc] >= PNR_GOOD_DB else "red")
+        ax.set_xlim(0, max(tb[-1], 1 / fs))
+        ax.set_ylim(-80, 5)
+        ax.set_xlabel("Time (s)", fontsize=8)
+        ax.set_ylabel("Level (dB)", fontsize=8)
+        ax.tick_params(labelsize=7)
+        ax.grid(True, alpha=0.3)
+    for ax in axes2[len(band_edc):]:
+        ax.set_visible(False)
 
 
 def _print_summary(results: list) -> None:
@@ -393,7 +465,7 @@ def _print_summary(results: list) -> None:
     print(f"  MEASUREMENT SUMMARY — {n_ch} channel(s)")
     print(f"{'═'*74}")
     print(f"  {'Mic':>4}  {'Rec peak':>9}  {'Rec SNR':>8}  "
-          f"{'Clip':>5}  {'RIR SNR':>8}  {'RT60':>7}  {'Trunc':>6}  {'Pass':>6}")
+          f"{'Clip':>5}  {'RIR PNR':>8}  {'RT60':>7}  {'Trunc':>6}  {'Pass':>6}")
     print(f"  {'─'*66}")
     for r in results:
         rq    = r.get("recording") or {}
@@ -407,7 +479,7 @@ def _print_summary(results: list) -> None:
               f"{rq.get('peak_db', float('nan')):>9.1f}  "
               f"{rq.get('snr_db',  float('nan')):>8.1f}  "
               f"{'YES' if rq.get('clipped') else 'no':>5}  "
-              f"{iq.get('snr_db',  float('nan')):>8.1f}  "
+              f"{iq.get('pnr_db',  float('nan')):>8.1f}  "
               f"{rt60:>7.2f}  "
               f"{trunc:>6}  "
               f"{ok:>6}")
@@ -416,7 +488,158 @@ def _print_summary(results: list) -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  3. Combined check — all channels at once
+#  3. Advice for the next measurement
+# ══════════════════════════════════════════════════════════════════════════════
+
+def recommend_actions(
+    results:          list,
+    t_sweep:          float,
+    t_idle:           float,
+    n_averages:       int  = 1,
+    n_rejected:       int  = 0,
+    averaging_script: bool = False,
+) -> list:
+    """
+    Print what to change before the next measurement, based on the results of
+    check_recording() and check_rir(). Nothing is changed automatically: each
+    suggestion names the setting and by how much, so you can choose.
+
+    Parameters
+    ----------
+    results          : list of {"mic", "recording", "rir"} dicts, as returned by
+                       check_all(); "recording" or "rir" may be None
+    t_sweep, t_idle  : sweep and idle length used, in seconds
+    n_averages       : number of sweeps averaged into the RIR (1 = single sweep)
+    n_rejected       : repetitions rejected as outliers (averaging script)
+    averaging_script : True in the averaging script, where T_SWEEP and T_IDLE
+                       follow from RT60_ESTIMATE, so the advice names that setting
+
+    Returns
+    -------
+    list of suggestion strings (empty when no change is needed)
+    """
+    advice = []
+    recs = [(r["mic"], r["recording"]) for r in results if r.get("recording")]
+    rirs = [(r["mic"], r["rir"]) for r in results if r.get("rir")]
+
+    def names(items):
+        return ", ".join(str(m) for m in items)
+
+    # ── setup and input level: fix these before judging the RIR ──────────────
+    missing = [m for m, q in recs if not q["sweep_found"]]
+    if missing:
+        advice.append(f"CHECK THE SETUP: the sweep was not found in the recording of {names(missing)}. "
+                      f"Check the input channel (mic_channel / input_mapping), cables, phantom power "
+                      f"and that the speaker is switched on.")
+    clipped = [m for m, q in recs if q["clipped"]]
+    if clipped:
+        advice.append(f"REDUCE THE MICROPHONE GAIN (or VOLUME): the recording clipped on {names(clipped)}. "
+                      f"Clipping distorts the RIR — repeat this measurement.")
+    for m, q in recs:
+        if m in missing or m in clipped:
+            continue
+        if q["peak_db"] > -3:
+            advice.append(f"REDUCE THE MICROPHONE GAIN on {m} by about "
+                          f"{q['peak_db'] - TARGET_PEAK_DBFS:.0f} dB: the peak ({q['peak_db']:.1f} dBFS) "
+                          f"is close to clipping. Aim for about {TARGET_PEAK_DBFS} dBFS.")
+        elif q["peak_db"] < PEAK_WARN_DBFS:
+            advice.append(f"INCREASE THE MICROPHONE GAIN on {m} by about "
+                          f"{TARGET_PEAK_DBFS - q['peak_db']:.0f} dB: the peak is only "
+                          f"{q['peak_db']:.1f} dBFS. Aim for about {TARGET_PEAK_DBFS} dBFS. "
+                          f"If the preamp is already at maximum, raise the speaker volume instead.")
+    if missing or clipped:
+        _print_advice(advice)
+        return advice
+
+    # ── idle time: has the decay reached the noise before the last second? ───
+    not_done = [(m, q) for m, q in rirs if q["truncated"]]
+    if not_done:
+        rts  = [q["rt60_estimate_s"] for _, q in rirs if np.isfinite(q["rt60_estimate_s"])]
+        rt   = max(rts) if rts else t_idle
+        pnr  = max(q["pnr_db"] for _, q in rirs)
+        need = max(math.ceil(rt * min(pnr, 100) / 60 + NOISE_TAIL_S + 0.5), t_idle + 1)
+        margin = max(q["decay_margin_db"] for _, q in not_done)
+        how = (f"set RT60_ESTIMATE = {need - 1:.1f} (gives T_IDLE = {need} s; now {t_idle} s)"
+               if averaging_script else f"set T_IDLE = {need} s (now {t_idle} s)")
+        advice.append(f"EXTEND THE IDLE TIME: on {names(m for m, _ in not_done)} the decay is still "
+                      f"{margin:.0f} dB above the noise when the last second of the RIR starts, so the "
+                      f"noise level, SNR and PNR are not reliable. {how[0].upper() + how[1:]}.")
+
+    # ── noise floor: PNR too low for T30 (broadband or any octave band) ───────
+    low = []
+    for m, q in rirs:
+        if q["pnr_db"] < PNR_GOOD_DB:
+            low.append((q["pnr_db"], m, "broadband"))
+        low += [(v, m, f"{fc} Hz") for fc, v in q["band_pnr_db"].items() if v < PNR_GOOD_DB]
+    if low:
+        worst   = min(v for v, _, _ in low)
+        deficit = PNR_GOOD_DB - worst + 3                 # +3 dB safety margin
+        factor  = 10 ** (deficit / 10)
+        order   = lambda w: -1.0 if w == "broadband" else float(w.split()[0])
+        where   = ", ".join(sorted({w for _, _, w in low}, key=order))
+        opts = []
+        if any(q["peak_db"] < PEAK_WARN_DBFS for _, q in recs):
+            opts.append("first raise the microphone gain (see above) and measure again")
+        if averaging_script:
+            n_new = math.ceil(n_averages * factor)
+            opts.append(f"MORE AVERAGES: N_AVERAGES = {n_new} (now {n_averages})")
+            opts.append(f"LONGER SWEEP: raise RT60_ESTIMATE (T_SWEEP = 2 × RT60_ESTIMATE, now {t_sweep} s; "
+                        f"each doubling ≈ +3 dB)")
+        else:
+            n_new = max(math.ceil(factor), 2)
+            opts.append(f"AVERAGE SWEEPS: use generateSweep_measure_calculateRIR--singleMic_avg.py with "
+                        f"N_AVERAGES = {n_new} (≈ +{10 * np.log10(n_new):.0f} dB)")
+            t_new = math.ceil(t_sweep * factor)
+            if t_new <= 60:
+                opts.append(f"LONGER SWEEP: T_SWEEP = {t_new} s (now {t_sweep} s; each doubling ≈ +3 dB)")
+        opts.append("LOUDER SPEAKER (VOLUME or amplifier) if the recording peak allows it — this helps "
+                    "against room noise, raising the microphone gain alone does not")
+        opts.append("QUIETER ROOM: switch off ventilation/fans, close doors, measure when it is quiet")
+        if PNR_WARN_DB <= worst and all(w != "broadband" for _, _, w in low):
+            opts.append(f"or accept T20 instead of T30 for {where} (needs only {PNR_WARN_DB} dB)")
+        letters = "abcdefg"
+        advice.append(f"NOISE FLOOR TOO HIGH for T30 in {where} (worst PNR {worst:.0f} dB, T30 needs "
+                      f"{PNR_GOOD_DB} dB — about {deficit:.0f} dB more is needed). Options:\n"
+                      + "\n".join(f"{letters[i]}) {o}" for i, o in enumerate(opts)))
+
+    # ── latency offset / deconvolution ───────────────────────────────────────
+    pre = [(m, q) for m, q in rirs if q["pre_ringing_db"] >= -30]
+    if pre:
+        advice.append(f"RE-RUN calibration.py and update OFFSET: energy before the direct sound on "
+                      f"{names(m for m, _ in pre)} ({max(q['pre_ringing_db'] for _, q in pre):+.0f} dB re peak) "
+                      f"suggests a wrong latency offset. If it stays, lower VOLUME (speaker distortion).")
+    early = [m for m, q in rirs if q["direct_time_ms"] < 0.5]
+    if early:
+        advice.append(f"CHECK OFFSET: the direct sound is at the very start of the RIR on {names(early)}, "
+                      f"so part of it may be cut off. Re-run calibration.py and update OFFSET.")
+
+    # ── averaging: many repetitions rejected ─────────────────────────────────
+    if n_rejected:
+        total = n_averages + n_rejected
+        advice.append(f"NOISY ROOM: {n_rejected} of {total} repetitions were rejected because of noise. "
+                      f"Wait for a quieter moment, remove the noise source, or increase N_AVERAGES "
+                      f"so enough clean repetitions remain.")
+
+    _print_advice(advice)
+    return advice
+
+
+def _print_advice(advice: list) -> None:
+    print(f"\n{'═'*74}")
+    print("  WHAT TO DO NEXT")
+    print(f"{'═'*74}")
+    if not advice:
+        print("  ✅ Measurement looks good — no changes needed. Continue with the next position.")
+    for i, item in enumerate(advice, 1):
+        head, *options = item.split("\n")
+        print(textwrap.fill(head, width=74, initial_indent=f"  {i}. ", subsequent_indent="     "))
+        for opt in options:
+            print(textwrap.fill(opt, width=74, initial_indent="       ", subsequent_indent="          "))
+    print(f"{'═'*74}\n")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  4. Combined check — all channels at once
 # ══════════════════════════════════════════════════════════════════════════════
 
 def check_all(
@@ -462,6 +685,8 @@ def check_all(
         results.append({"mic": name, "recording": rec_q, "rir": rir_q})
 
     _print_summary(results)
+    if plot:
+        plt.show()
     return results
 
 
@@ -569,6 +794,8 @@ def check_folder(
             results.append({"mic": name, "recording": rec_q, "rir": None})
 
     _print_summary(results)
+    if plot:
+        plt.show()
     return results
 
 
