@@ -181,26 +181,33 @@ def check_recording(
     sweep_found  = 0 < sweep_lag_s < (n / fs - t_sweep)
 
     # ── console report ────────────────────────────────────────────────────────
-    print(f"\n{'═'*54}")
-    print(f"  Recording quality — {label}")
-    print(f"{'═'*54}")
-    if peak > PEAK_GOOD_DBFS:
-        peak_flag = "⚠️  (close to clipping)"
+    print(f"\n{'═'*74}")
+    print(f"  RECORDING CHECK — {label}   (the raw microphone signal)")
+    print(f"{'═'*74}")
+    if clipped:
+        level_note = f"❌ too loud: {clip_count} samples hit the maximum (clipping)"
+    elif peak > PEAK_GOOD_DBFS:
+        level_note = "⚠️  very loud, close to the maximum"
     elif peak < PEAK_WARN_DBFS:
-        peak_flag = "⚠️  (too quiet — raise the microphone gain)"
+        level_note = "⚠️  too quiet — turn up the microphone gain"
     else:
-        peak_flag = "✅"
-    print(f"  Peak level    : {peak:>7.1f} dBFS  {peak_flag}")
-    print(f"  Noise floor   : {noise_floor:>7.1f} dBFS")
-    print(f"  SNR           : {snr:>7.1f} dB    "
-          f"{_flag(snr, SNR_GOOD_DB, SNR_WARN_DB)}")
-    print(f"  Clipping      : {'YES ❌  (' + str(clip_count) + ' samples)' if clipped else 'none ✅'}")
-    print(f"  DC offset     : {dc:>+.5f}  ({dc_db:.1f} dBFS)")
-    print(f"  Sweep found   : {'YES ✅  at ' + f'{sweep_lag_s:.3f}s' if sweep_found else 'NOT FOUND ❌'}")
+        level_note = "✅ good"
+    print(f"  Loudest moment         : {peak:6.1f} dBFS  {level_note}")
+    print(f"                           (0 dBFS is the maximum; aim for about {TARGET_PEAK_DBFS} dBFS)")
+    print(f"  Background noise       : {noise_floor:6.1f} dBFS  (just before the sweep starts)")
+    print(f"  Sweep above the noise  : {snr:6.1f} dB    {_flag(snr, SNR_GOOD_DB, SNR_WARN_DB)}"
+          f"  (higher is better; aim for {SNR_GOOD_DB} dB or more)")
+    if sweep_found:
+        print(f"  Sweep heard by the mic : yes ✅  (arrives {sweep_lag_s * 1000:.0f} ms after playback starts)")
+    else:
+        print("  Sweep heard by the mic : NO ❌  — check the input channel, cables and speaker")
+    if dc_db > -40:                       # offset above 1 % of full scale
+        print(f"  Signal offset          : ⚠️  the signal is shifted away from zero ({dc:+.4f})"
+              f" — check the microphone and preamp")
 
     passed = (not clipped) and (snr >= SNR_WARN_DB) and sweep_found
-    print(f"  Overall       : {'✅ PASS' if passed else '⚠️  REVIEW NEEDED'}")
-    print(f"{'═'*54}")
+    print(f"  Result                 : {'✅ OK' if passed else '⚠️  needs attention — see WHAT TO DO NEXT below'}")
+    print(f"{'═'*74}")
 
     if plot:
         _plot_recording(rec, sweep_arr, fs, label, lag, t_sweep, t_idle)
@@ -343,31 +350,42 @@ def check_rir(
     rt60 = (i25[0] - i5[0]) / fs * 3 if (len(i5) and len(i25)) else float('nan')
 
     # ── console report ────────────────────────────────────────────────────────
-    print(f"\n{'═'*54}")
-    print(f"  RIR quality — {label}")
-    print(f"{'═'*54}")
-    print(f"  Peak level    : {peak:>7.1f} dB")
-    print(f"  Noise level   : {noise_floor:>7.1f} dB    (last {noise_len/fs:.1f} s of the RIR)")
-    print(f"  PNR           : {pnr:>7.1f} dB    "
-          f"{_flag(pnr, PNR_GOOD_DB, PNR_WARN_DB)}  (peak power / noise power)")
-    print(f"  SNR           : {snr:>7.1f} dB        (mean power direct sound → noise window / noise power)")
-    band_str = "  ".join(f"{fc}:{v:.0f}{'' if v >= PNR_GOOD_DB else '⚠️'}" for fc, v in band_pnr.items())
-    print(f"  PNR per band  : {band_str}")
-    print(f"                  (dB; T30 needs ≥{PNR_GOOD_DB}, T20 ≥{PNR_WARN_DB} — ⚠️ = below {PNR_GOOD_DB})")
-    print(f"  Direct sound  : sample {direct_idx}  "
-          f"({direct_idx/fs*1000:.1f} ms)")
-    print(f"  Pre-ringing   : {pre_ringing_rel:>+.1f} dB rel. peak  "
-          f"{'✅' if pre_ringing_rel < -40 else '⚠️  (check deconv)'}")
-    print(f"  Decay done    : {'NO ⚠️  (' + f'{end_margin:+.1f} dB above noise when the noise window starts — increase T_IDLE)' if truncated else 'yes ✅  (reaches noise before the noise window)'}")
-    if np.isfinite(rt60):
-        print(f"  RT60 estimate : {rt60:.2f} s  (T20 extrapolation)")
+    print(f"\n{'═'*74}")
+    print(f"  IMPULSE RESPONSE CHECK — {label}   (how the room responds to a short click)")
+    print(f"{'═'*74}")
+    print(f"  Background noise       : {noise_floor:6.1f} dB    (measured in the last {noise_len/fs:.1f} s of the response)")
+    print(f"  Peak above the noise   : {pnr:6.1f} dB    {_flag(pnr, PNR_GOOD_DB, PNR_WARN_DB)}  (called PNR)")
+    print(f"                           how far the sound can be followed while it dies away, before it")
+    print(f"                           disappears in the noise. T30 needs {PNR_GOOD_DB} dB, T20 needs {PNR_WARN_DB} dB.")
+    print(f"  Average above the noise: {snr:6.1f} dB        (called SNR: the average level from the first")
+    print(f"                           sound until the last second, compared with the noise)")
+    print("  Peak above the noise per frequency band:")
+    items = [f"{fc:>4} Hz: {v:3.0f} dB{'' if v >= PNR_GOOD_DB else ' ⚠️'}" for fc, v in band_pnr.items()]
+    for row in range(0, len(items), 4):
+        print("    " + "   ".join(items[row:row + 4]))
+    if any(v < PNR_GOOD_DB for v in band_pnr.values()):
+        print(f"    ⚠️ = below {PNR_GOOD_DB} dB: T30 is not reliable in that band")
+    print(f"  First sound arrives    : after {direct_idx/fs*1000:.1f} ms  "
+          f"(≈ {direct_idx/fs*343:.1f} m speaker → microphone — does that match the real distance?)")
+    if len(pre_region) == 0:
+        print("  Sound before it        : none ✅")
     else:
-        print(f"  RT60 estimate : N/A  (insufficient SNR for T20)")
-    print(f"  RIR length    : {n/fs:.2f} s")
+        pre_note = "✅" if pre_ringing_rel < -40 else "⚠️  (should be far below the peak — OFFSET may be wrong)"
+        print(f"  Sound before it        : {pre_ringing_rel:+.0f} dB compared with the peak  {pre_note}")
+    if truncated:
+        print(f"  Sound died out in time : NO ⚠️  still {end_margin:.0f} dB above the noise when the last second")
+        print(f"                           starts — the silence after the sweep is too short")
+    else:
+        print("  Sound died out in time : yes ✅  (silent before the last second)")
+    if np.isfinite(rt60):
+        print(f"  Reverberation (rough)  : {rt60:.2f} s  (time for the sound to drop by 60 dB)")
+    else:
+        print("  Reverberation (rough)  : could not be estimated — too much noise")
+    print(f"  Length of the response : {n/fs:.2f} s")
 
     passed = (pnr >= PNR_WARN_DB) and (not truncated) and (pre_ringing_rel < -30)
-    print(f"  Overall       : {'✅ PASS' if passed else '⚠️  REVIEW NEEDED'}")
-    print(f"{'═'*54}")
+    print(f"  Result                 : {'✅ OK' if passed else '⚠️  needs attention — see WHAT TO DO NEXT below'}")
+    print(f"{'═'*74}")
 
     if plot:
         _plot_rir(rir, edc, t_edc, direct_idx, rt60, fs, label,
@@ -509,7 +527,7 @@ def recommend_actions(
     results          : list of {"mic", "recording", "rir"} dicts, as returned by
                        check_all(); "recording" or "rir" may be None
     t_sweep, t_idle  : sweep and idle length used, in seconds
-    n_averages       : number of sweeps averaged into the RIR (1 = single sweep)
+    n_averages       : N_AVERAGES setting: repetitions recorded for averaging (1 = single sweep)
     n_rejected       : repetitions rejected as outliers (averaging script)
     averaging_script : True in the averaging script, where T_SWEEP and T_IDLE
                        follow from RT60_ESTIMATE, so the advice names that setting
@@ -528,25 +546,27 @@ def recommend_actions(
     # ── setup and input level: fix these before judging the RIR ──────────────
     missing = [m for m, q in recs if not q["sweep_found"]]
     if missing:
-        advice.append(f"CHECK THE SETUP: the sweep was not found in the recording of {names(missing)}. "
-                      f"Check the input channel (mic_channel / input_mapping), cables, phantom power "
-                      f"and that the speaker is switched on.")
+        advice.append(f"CHECK THE SETUP — the microphone did not pick up the sweep on {names(missing)}. "
+                      f"Check the input channel (mic_channel / input_mapping at the top of the script), "
+                      f"the cables, phantom power, and that the speaker is switched on.")
     clipped = [m for m, q in recs if q["clipped"]]
     if clipped:
-        advice.append(f"REDUCE THE MICROPHONE GAIN (or VOLUME): the recording clipped on {names(clipped)}. "
-                      f"Clipping distorts the RIR — repeat this measurement.")
+        advice.append(f"TURN DOWN THE MICROPHONE GAIN (or the speaker VOLUME) — the recording on "
+                      f"{names(clipped)} was too loud and clipped. Clipping distorts the result, "
+                      f"so repeat this measurement.")
     for m, q in recs:
         if m in missing or m in clipped:
             continue
         if q["peak_db"] > -3:
-            advice.append(f"REDUCE THE MICROPHONE GAIN on {m} by about "
-                          f"{q['peak_db'] - TARGET_PEAK_DBFS:.0f} dB: the peak ({q['peak_db']:.1f} dBFS) "
-                          f"is close to clipping. Aim for about {TARGET_PEAK_DBFS} dBFS.")
+            advice.append(f"TURN DOWN THE MICROPHONE GAIN on {m} by about "
+                          f"{q['peak_db'] - TARGET_PEAK_DBFS:.0f} dB — the loudest moment "
+                          f"({q['peak_db']:.1f} dBFS) is very close to the maximum. "
+                          f"Aim for about {TARGET_PEAK_DBFS} dBFS.")
         elif q["peak_db"] < PEAK_WARN_DBFS:
-            advice.append(f"INCREASE THE MICROPHONE GAIN on {m} by about "
-                          f"{TARGET_PEAK_DBFS - q['peak_db']:.0f} dB: the peak is only "
-                          f"{q['peak_db']:.1f} dBFS. Aim for about {TARGET_PEAK_DBFS} dBFS. "
-                          f"If the preamp is already at maximum, raise the speaker volume instead.")
+            advice.append(f"TURN UP THE MICROPHONE GAIN on {m} by about "
+                          f"{TARGET_PEAK_DBFS - q['peak_db']:.0f} dB — the recording is very quiet "
+                          f"(loudest moment {q['peak_db']:.1f} dBFS). Aim for about {TARGET_PEAK_DBFS} dBFS. "
+                          f"If the gain is already at maximum, turn up the speaker instead.")
     if missing or clipped:
         _print_advice(advice)
         return advice
@@ -559,11 +579,14 @@ def recommend_actions(
         pnr  = max(q["pnr_db"] for _, q in rirs)
         need = max(math.ceil(rt * min(pnr, 100) / 60 + NOISE_TAIL_S + 0.5), t_idle + 1)
         margin = max(q["decay_margin_db"] for _, q in not_done)
-        how = (f"set RT60_ESTIMATE = {need - 1:.1f} (gives T_IDLE = {need} s; now {t_idle} s)"
-               if averaging_script else f"set T_IDLE = {need} s (now {t_idle} s)")
-        advice.append(f"EXTEND THE IDLE TIME: on {names(m for m, _ in not_done)} the decay is still "
-                      f"{margin:.0f} dB above the noise when the last second of the RIR starts, so the "
-                      f"noise level, SNR and PNR are not reliable. {how[0].upper() + how[1:]}.")
+        how = (f"Set RT60_ESTIMATE = {need - 1:.1f} at the top of the script (this makes the "
+               f"silence T_IDLE {need} s; now {t_idle} s)"
+               if averaging_script else
+               f"Set T_IDLE = {need} at the top of the script (now {t_idle} s)")
+        advice.append(f"MAKE THE SILENCE AFTER EACH SWEEP LONGER — on {names(m for m, _ in not_done)} "
+                      f"the room was still ringing ({margin:.0f} dB above the noise) when the last "
+                      f"second began. The noise is measured in that last second, so the noise values "
+                      f"are not reliable yet. {how}.")
 
     # ── noise floor: PNR too low for T30 (broadband or any octave band) ───────
     low = []
@@ -579,46 +602,57 @@ def recommend_actions(
         where   = ", ".join(sorted({w for _, _, w in low}, key=order))
         opts = []
         if any(q["peak_db"] < PEAK_WARN_DBFS for _, q in recs):
-            opts.append("first raise the microphone gain (see above) and measure again")
+            opts.append("Turn up the microphone gain first (see above), then measure again.")
         if averaging_script:
-            n_new = math.ceil(n_averages * factor)
-            opts.append(f"MORE AVERAGES: N_AVERAGES = {n_new} (now {n_averages})")
-            opts.append(f"LONGER SWEEP: raise RT60_ESTIMATE (T_SWEEP = 2 × RT60_ESTIMATE, now {t_sweep} s; "
-                        f"each doubling ≈ +3 dB)")
+            n_kept = max(n_averages - n_rejected, 1)
+            n_new  = math.ceil(n_kept * factor) + n_rejected      # keep room for the same number of rejections
+            opts.append(f"Use more repetitions: set N_AVERAGES = {n_new} (now {n_averages}). "
+                        f"Doubling the repetitions gives about 3 dB.")
+            opts.append(f"Use longer sweeps: raise RT60_ESTIMATE at the top of the script (the sweep "
+                        f"lasts 2 × RT60_ESTIMATE, now {t_sweep} s). Doubling the length gives about 3 dB.")
         else:
             n_new = max(math.ceil(factor), 2)
-            opts.append(f"AVERAGE SWEEPS: use generateSweep_measure_calculateRIR--singleMic_avg.py with "
-                        f"N_AVERAGES = {n_new} (≈ +{10 * np.log10(n_new):.0f} dB)")
+            opts.append(f"Average several sweeps: measure with "
+                        f"generateSweep_measure_calculateRIR--singleMic_avg.py and N_AVERAGES = {n_new} "
+                        f"(about +{10 * np.log10(n_new):.0f} dB).")
             t_new = math.ceil(t_sweep * factor)
             if t_new <= 60:
-                opts.append(f"LONGER SWEEP: T_SWEEP = {t_new} s (now {t_sweep} s; each doubling ≈ +3 dB)")
-        opts.append("LOUDER SPEAKER (VOLUME or amplifier) if the recording peak allows it — this helps "
-                    "against room noise, raising the microphone gain alone does not")
-        opts.append("QUIETER ROOM: switch off ventilation/fans, close doors, measure when it is quiet")
+                opts.append(f"Use a longer sweep: set T_SWEEP = {t_new} (now {t_sweep} s). "
+                            f"Doubling the length gives about 3 dB.")
+        opts.append("Make the speaker louder (VOLUME or the amplifier), as long as the recording "
+                    "does not clip. Turning up only the microphone gain does not help against "
+                    "noise in the room.")
+        opts.append("Make the room quieter: switch off ventilation and fans, close doors, "
+                    "measure when nobody is around.")
         if PNR_WARN_DB <= worst and all(w != "broadband" for _, _, w in low):
-            opts.append(f"or accept T20 instead of T30 for {where} (needs only {PNR_WARN_DB} dB)")
+            opts.append(f"Or use T20 instead of T30 for {where}: T20 needs only {PNR_WARN_DB} dB.")
         letters = "abcdefg"
-        advice.append(f"NOISE FLOOR TOO HIGH for T30 in {where} (worst PNR {worst:.0f} dB, T30 needs "
-                      f"{PNR_GOOD_DB} dB — about {deficit:.0f} dB more is needed). Options:\n"
+        advice.append(f"TOO MUCH NOISE to measure T30 reliably in {where} — the sound there rises "
+                      f"only {worst:.0f} dB above the noise, and T30 needs {PNR_GOOD_DB} dB. You need "
+                      f"about {deficit:.0f} dB more (including a small safety margin). Choose one:\n"
                       + "\n".join(f"{letters[i]}) {o}" for i, o in enumerate(opts)))
 
     # ── latency offset / deconvolution ───────────────────────────────────────
     pre = [(m, q) for m, q in rirs if q["pre_ringing_db"] >= -30]
     if pre:
-        advice.append(f"RE-RUN calibration.py and update OFFSET: energy before the direct sound on "
-                      f"{names(m for m, _ in pre)} ({max(q['pre_ringing_db'] for _, q in pre):+.0f} dB re peak) "
-                      f"suggests a wrong latency offset. If it stays, lower VOLUME (speaker distortion).")
+        advice.append(f"RUN calibration.py AGAIN and update OFFSET — on {names(m for m, _ in pre)} "
+                      f"there is sound before the first arrival "
+                      f"({max(q['pre_ringing_db'] for _, q in pre):+.0f} dB compared with the peak). "
+                      f"That usually means the latency setting is wrong. If it does not go away, "
+                      f"lower the speaker VOLUME: the speaker may be distorting.")
     early = [m for m, q in rirs if q["direct_time_ms"] < 0.5]
     if early:
-        advice.append(f"CHECK OFFSET: the direct sound is at the very start of the RIR on {names(early)}, "
-                      f"so part of it may be cut off. Re-run calibration.py and update OFFSET.")
+        advice.append(f"CHECK OFFSET — on {names(early)} the first sound arrives right at the start "
+                      f"of the response, so part of it may be cut off. Run calibration.py again "
+                      f"and update OFFSET.")
 
     # ── averaging: many repetitions rejected ─────────────────────────────────
     if n_rejected:
-        total = n_averages + n_rejected
-        advice.append(f"NOISY ROOM: {n_rejected} of {total} repetitions were rejected because of noise. "
-                      f"Wait for a quieter moment, remove the noise source, or increase N_AVERAGES "
-                      f"so enough clean repetitions remain.")
+        were = "was" if n_rejected == 1 else "were"
+        advice.append(f"THE ROOM WAS NOISY — {n_rejected} of the {n_averages} repetitions {were} thrown away "
+                      f"because of a disturbance (a door, footsteps, talking …). Wait for a quieter "
+                      f"moment, remove the noise source, or increase N_AVERAGES so enough good "
+                      f"repetitions remain.")
 
     _print_advice(advice)
     return advice
@@ -626,10 +660,10 @@ def recommend_actions(
 
 def _print_advice(advice: list) -> None:
     print(f"\n{'═'*74}")
-    print("  WHAT TO DO NEXT")
+    print("  WHAT TO DO NEXT   (suggestions — you decide what to change)")
     print(f"{'═'*74}")
     if not advice:
-        print("  ✅ Measurement looks good — no changes needed. Continue with the next position.")
+        print("  ✅ The measurement looks good — no changes needed. Continue with the next position.")
     for i, item in enumerate(advice, 1):
         head, *options = item.split("\n")
         print(textwrap.fill(head, width=74, initial_indent=f"  {i}. ", subsequent_indent="     "))

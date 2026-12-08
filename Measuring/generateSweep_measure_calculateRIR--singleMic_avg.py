@@ -131,10 +131,11 @@ if IDLE_NOISE_LEVEL > 0:
         playback[idle_start:idle_end] += IDLE_NOISE_LEVEL * rng.standard_normal(idle_end - idle_start)
 
 total_sec = n_periods * period_len / SAMPLE_RATE
-print(f"Measurement parameters:")
-print(f"  T_SWEEP={T_SWEEP} s, T_IDLE={T_IDLE} s, N_AVERAGES={N_AVERAGES}")
-print(f"  Sweeps played: {N_AVERAGES + 1} (1 latency absorber + {N_AVERAGES} useful)")
-print(f"  Total recording duration: {total_sec:.1f} s  ({total_sec/60:.1f} min)")
+print("Measurement settings:")
+print(f"  Each sweep lasts {T_SWEEP} s, followed by {T_IDLE} s of silence (T_SWEEP, T_IDLE)")
+print(f"  {N_AVERAGES + 1} sweeps are played: the first only warms up the audio interface,")
+print(f"  the other {N_AVERAGES} are averaged (N_AVERAGES)")
+print(f"  Total duration: {total_sec:.0f} s — keep the room quiet until it is finished")
 
 # ---------------------------------------------------------------------------
 # Audio device setup
@@ -169,14 +170,14 @@ for i in range(1, N_AVERAGES + 1):              # i=0 is the latency absorber, s
     start = i * period_len
     chunk = recording_raw[start : start + period_len]
     if len(chunk) < period_len:                 # guard: recording ended early (OS scheduling)
-        print(f"  WARNING: sweep {i} is short ({len(chunk)} < {period_len} samples), discarding.")
+        print(f"  ⚠️  Repetition {i} was cut short (the recording ended early) — not used.")
         continue
     slices.append(chunk)
 
 if len(slices) < MIN_CLEAN:
     raise RuntimeError(
-        f"Only {len(slices)} complete slice(s) recorded — expected {N_AVERAGES}. "
-        f"Recording ended early."
+        f"Only {len(slices)} complete repetition(s) were recorded instead of {N_AVERAGES}: "
+        f"the recording ended early. Run the measurement again."
     )
 
 # ---------------------------------------------------------------------------
@@ -205,14 +206,6 @@ idle_energies = np.array([
 ])
 idle_reference = np.median(idle_energies, axis=0)   # per-window energy of a typical repetition
 
-# Print raw energies first so the user can diagnose threshold issues
-# without having to add debug prints manually.
-print("  Per-sweep energies (relative to median):")
-_energies_tmp = np.array([np.sum(s ** 2) for s in slices])
-_med_tmp      = np.median(_energies_tmp)
-for _si, _e in enumerate(_energies_tmp):
-    print(f"    Sweep {_si+1}: {10*np.log10(_e/_med_tmp):+.2f} dB  (threshold ±{OUTLIER_THRESHOLD_DB} dB)")
-
 clean_slices  = []
 rejection_log = []          # one entry per sweep, for the diagnostic plots
 
@@ -221,33 +214,36 @@ for i, (s, e) in enumerate(zip(slices, energies)):
 
     # Stage 1: global energy — primary defence for sweep contamination
     if abs(global_dev_db) >= OUTLIER_THRESHOLD_DB:
-        rejection_log.append((i + 1, global_dev_db, "REJECTED – global energy"))
+        rejection_log.append((i + 1, global_dev_db,
+                              "REJECTED ❌ — louder or quieter than the others (noise during the sweep?)"))
         continue
 
     # Stage 2: transient in IDLE portion, relative to the other repetitions
     idle_peak_db = float(np.max(10 * np.log10((idle_energies[i] + 1e-30) / (idle_reference + 1e-30))))
     if idle_peak_db > LOCAL_TRANSIENT_DB:
         rejection_log.append((i + 1, global_dev_db,
-                              f"REJECTED – transient in IDLE ({idle_peak_db:.1f} dB) "
-                              f"— corrupts RIR tail only"))
+                              f"REJECTED ❌ — a short noise in the silence after the sweep, "
+                              f"{idle_peak_db:.0f} dB louder than in the others (door, footstep?)"))
         continue
 
     clean_slices.append(s)
-    rejection_log.append((i + 1, global_dev_db, "OK"))
+    rejection_log.append((i + 1, global_dev_db, "OK ✅"))
 
+print("\nChecking each repetition for disturbances:")
+print(f"  (total loudness compared with the typical repetition; more than ±{OUTLIER_THRESHOLD_DB:.0f} dB = rejected)")
 for sweep_n, dev, status in rejection_log:
-    print(f"  Sweep {sweep_n}: {status}  (global ΔE = {dev:+.1f} dB)")
+    print(f"  Repetition {sweep_n}: {dev:+5.2f} dB  {status}")
 
 n_rejected = len(slices) - len(clean_slices)
 if n_rejected > 0:
-    print(f"  WARNING: {n_rejected}/{len(slices)} repetition(s) rejected as outliers.")
-print(f"  Averaging {len(clean_slices)} clean repetitions.")
+    print(f"  ⚠️  {n_rejected} of the {len(slices)} repetitions {'was' if n_rejected == 1 else 'were'} rejected.")
+print(f"  The {len(clean_slices)} good repetitions are averaged.\n")
 
 if len(clean_slices) < MIN_CLEAN:
     raise RuntimeError(
-        f"Only {len(clean_slices)} clean sweep(s) survived rejection — "
-        f"minimum required is {MIN_CLEAN}. "
-        f"Fix the noise source or increase N_AVERAGES."
+        f"Only {len(clean_slices)} good repetition(s) left, at least {MIN_CLEAN} are needed. "
+        f"The room was too noisy: wait for a quieter moment, remove the noise source, "
+        f"or increase N_AVERAGES."
     )
 
 # Average raw recordings, THEN deconvolve once — never average RIRs directly
@@ -317,7 +313,8 @@ for i, (s, (sweep_n, dev, status)) in enumerate(zip(slices, rejection_log)):
     axes[i].axvline(sweep_boundary_sec, color="white", linestyle="--",
                     linewidth=0.8, label="sweep/idle boundary")
     title_color = "red" if "REJECTED" in status else "green"
-    axes[i].set_title(f"Sweep {sweep_n}: {status}  (ΔE = {dev:+.1f} dB)",
+    verdict = "rejected" if "REJECTED" in status else "OK"
+    axes[i].set_title(f"Repetition {sweep_n}: {verdict}  (loudness {dev:+.1f} dB vs. typical)",
                       color=title_color, fontsize=9)
     axes[i].set_ylabel("Hz", fontsize=8)
 
@@ -347,5 +344,5 @@ mic_label = f"ch{mic_channel}"
 rec_q = check_recording(recording_raw, sweep, SAMPLE_RATE, T_SWEEP, T_IDLE, mic_name=mic_label, plot=False)
 rir_q = check_rir(rir, SAMPLE_RATE, mic_name=f"{mic_label} (averaged)")
 recommend_actions([{"mic": mic_label, "recording": rec_q, "rir": rir_q}], T_SWEEP, T_IDLE,
-                  n_averages=len(clean_slices), n_rejected=n_rejected, averaging_script=True)
+                  n_averages=N_AVERAGES, n_rejected=n_rejected, averaging_script=True)
 plt.show()
