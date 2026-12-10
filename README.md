@@ -6,15 +6,15 @@ A suite of Python scripts designed for acoustic measurements, sweep generation, 
 
 * **Measurement Suite**: Scripts for generating logarithmic sweeps and synchronized play/record functionality.
 * **Acoustic Analysis**: Automated calculation of acoustic parameters including reverberation time (RT), EDT, and octave-band analysis.
-* **Calibration Tools**: Specialized scripts for microphone and probe calibration to ensure measurement accuracy[cite: 3].
-* **Library Modules**: Custom modules for acoustic feedback simulation and signal processing[cite: 3].
+* **Calibration Tools**: Specialized scripts for microphone and probe calibration to ensure measurement accuracy.
+* **Library Modules**: Custom modules for acoustic feedback simulation and signal processing.
 
 ## 📂 Repository Structure
 
-- **`Measuring/`**: Core measurement scripts and hardware interface logic[cite: 3].
-- **`Processing/`**: Tools for analyzing captured recordings and calculating RIR parameters[cite: 3].
-- **`lib/`**: Shared acoustic utilities and signal processing algorithms[cite: 3].
-- **`Recordings/` & `RIRs/`**: Local directories for data storage (configured in `.gitignore`)[cite: 3].
+- **`Measuring/`**: Core measurement scripts and hardware interface logic.
+- **`Processing/`**: Tools for analyzing captured recordings and calculating RIR parameters.
+- **`lib/`**: Shared acoustic utilities and signal processing algorithms.
+- **`Recordings/` & `RIRs/`**: Local directories for data storage (configured in `.gitignore`).
 
 ## Files in Measuring folder
 - **`generateSweep_measure_calculateRIR--singleMic.py`**: Plays a sweep, records one specified microphone, calculates and stores the RIR, and checks the data quality.
@@ -26,7 +26,7 @@ Both scripts have `N_REPETITIONS` at the top: `1` = one sweep, `3`–`8` = avera
 
 ## 🛠 Setup & Requirements
 
-Ensure you have Python 3.10+ installed. Install the necessary processing libraries[cite: 3]:
+Ensure you have Python 3.10+ installed. Install the necessary processing libraries:
 
 
 ```bash
