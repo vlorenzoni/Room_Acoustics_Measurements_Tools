@@ -146,10 +146,12 @@ for k, name in enumerate(mic_names):
 problem = [name for name, r in zip(mic_names, results)
            if not (r["recording"]["passed"] and r["rir"]["passed"]) or r["rir"]["truncated"]
            or not PEAK_WARN_DBFS <= r["recording"]["peak_db"] <= PEAK_GOOD_DBFS]
-# full plots for the problem mics, and always for the mic with the lowest band PNR
-# (the advice refers to its 'Decay curves per octave band' plot)
-worst_mic = min(mic_names, key=lambda n: min(results[mic_names.index(n)]["rir"]["band_pnr_db"].values()))
-plot_mics = problem + ([worst_mic] if worst_mic not in problem else [])
+# A mic gets its own full plot set only when it has a problem (above). An octave band
+# too noisy for T30 is usually the same on all mics (speaker, room), so only the worst
+# of those mics gets its own plots: the advice refers to its 'Decay curves per octave band'.
+low_pnr   = {name: min(r["rir"]["band_pnr_db"].values()) for name, r in zip(mic_names, results)}
+worst_mic = min(low_pnr, key=low_pnr.get)
+plot_mics = problem + ([worst_mic] if low_pnr[worst_mic] < PNR_GOOD_DB and worst_mic not in problem else [])
 
 for name in problem:
     print(reports[name], end="")
@@ -170,17 +172,56 @@ for name, r in zip(mic_names, results):
 print(f"  {'─'*70}")
 print("  SNR = signal-to-noise ratio of the recording (aim for 50 dB or more)")
 print("  PNR = peak-to-noise ratio of the RIR (T30 needs 45 dB, T20 needs 35 dB)")
-print(f"  Plots: 'All probe mics — decay curves' for all six mics side by side; "
-      f"full plots for mic {', '.join(plot_mics)}")
+print("  Plots: 'All probe mics — recorded sweeps', '... — spectrograms of the RIRs' and")
+print("         '... — decay curves' show all six mics")
+own = ([f"mic {n} (see its report above)" for n in problem]
+       + [f"mic {n} (noisiest band)" for n in plot_mics if n not in problem])
+print("         side by side" + (f"; own full plots for {', '.join(own)}" if own else "; no mic needs its own plots"))
 print(f"{'═'*74}")
 
 # ---------------------------------------------------------------------------
 # Plots
 # ---------------------------------------------------------------------------
-# Per-repetition spectrograms, for the mic with the strongest disturbance
+# Per-repetition spectrograms: one row per repetition, one column per mic
 if N_REPETITIONS > 1:
-    spec_mic = int(np.argmax(idle_peak_db.max(axis=0))) if n_rejected else 0
-    reps.plot_repetition_spectrograms(slices, log, sweep_len, SAMPLE_RATE, spec_mic, f"mic {mic_names[spec_mic]}")
+    reps.plot_repetition_spectrograms(slices, log, sweep_len, SAMPLE_RATE, [f"mic {n}" for n in mic_names])
+
+# All six recorded sweeps side by side (the recording that was deconvolved: the
+# average of the good repetitions when N_REPETITIONS > 1). A clean sweep is one bright
+# rising curve; hum, clicks or a mic that recorded nothing show up here first.
+fig, axes = plt.subplots(2, 3, figsize=(15, 7), sharex=True, sharey=True, constrained_layout=True)
+for ax, name, k in zip(axes.flat, mic_names, range(n_mics)):
+    spec, _, _, im = ax.specgram(averaged[:, k], Fs=SAMPLE_RATE, NFFT=1024, noverlap=512, cmap="inferno")
+    top = 10 * np.log10(spec.max() + 1e-30)
+    im.set_clim(top - 100, top)
+    ax.axvline(sweep_len / SAMPLE_RATE, color="white", ls="--", lw=0.8)
+    ax.set_title(f"mic {name}" + (" — see its own plots" if name in problem else ""),
+                 color="red" if name in problem else "black")
+for ax in axes[1]:
+    ax.set_xlabel("Time (s)")
+for ax in axes[:, 0]:
+    ax.set_ylabel("Frequency (Hz)")
+fig.colorbar(im, ax=axes, label="dB (each mic scaled to its own loudest point; bar shown for mic F)", shrink=0.8)
+fig.suptitle("All probe mics — recorded sweeps" + (f" (average of {n_good} repetitions)" if N_REPETITIONS > 1 else "")
+             + "  |  dashed line = end of the sweep", fontsize=12)
+
+# All six RIR spectrograms side by side — for noise artefacts: horizontal lines = hum
+# or fans, vertical stripes = clicks, bangs or doors. Each mic is scaled to its own
+# loudest point (0 dB), so artefacts show up on a quiet mic too.
+fig, axes = plt.subplots(2, 3, figsize=(15, 7), sharex=True, sharey=True, constrained_layout=True)
+for ax, name, rir in zip(axes.flat, mic_names, rirs):
+    spec, _, _, im = ax.specgram(rir, Fs=SAMPLE_RATE, NFFT=1024, noverlap=768, cmap="inferno")
+    top = 10 * np.log10(spec.max() + 1e-30)
+    im.set_clim(top - 90, top)
+    ax.set_title(f"mic {name}" + (" — see its own plots" if name in plot_mics else ""),
+                 color="red" if name in plot_mics else "black")
+for ax in axes[1]:
+    ax.set_xlabel("Time (s)")
+for ax in axes[:, 0]:
+    ax.set_ylabel("Frequency (Hz)")
+fig.colorbar(im, ax=axes, label="dB (each mic scaled to its own loudest point; bar shown for mic F)", shrink=0.8)
+fig.suptitle("All probe mics — spectrograms of the RIRs  |  horizontal lines = hum or fans, "
+             "vertical stripes = clicks, bangs or doors", fontsize=12)
 
 # All six RIRs side by side — level in dB with the decay curve on top
 fig, axes = plt.subplots(2, 3, figsize=(15, 7), sharex=True, sharey=True, constrained_layout=True)
@@ -205,11 +246,15 @@ axes.flat[0].legend(fontsize=8, loc="upper right")
 fig.suptitle("All probe mics — decay curves" + (f" (average of {n_good} repetitions)" if N_REPETITIONS > 1 else "")
              + f"  |  red title = PNR below {PNR_GOOD_DB} dB", fontsize=12)
 
-# Full plot set (RIR, spectrogram, decay curves per band) for the problem mics and the
-# mic with the lowest band PNR
+# Full plot sets for each mic with a problem: the recording (waveform, envelope,
+# spectrogram) and the RIR (RIR, spectrogram, decay curves per band). The mic with the
+# noisiest band, when it has no other problem, gets only the RIR plots.
 for name in plot_mics:
+    k = mic_names.index(name)
     with contextlib.redirect_stdout(io.StringIO()):
-        check_rir(rirs[mic_names.index(name)], SAMPLE_RATE, mic_name=name + rir_label, plot=True)
+        if name in problem:
+            check_recording(checked[:, k], sweep, SAMPLE_RATE, T_SWEEP, T_IDLE, mic_name=name, plot=True)
+        check_rir(rirs[k], SAMPLE_RATE, mic_name=name + rir_label, plot=True)
 
 # ---------------------------------------------------------------------------
 # Advice for the next measurement (printed before the plot windows open)

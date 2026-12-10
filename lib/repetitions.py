@@ -22,7 +22,7 @@ Functions
     split_repetitions(recording, period_len, n_repetitions)
     reject_disturbed(slices, sweep_len, fs, mic_names)
     print_rejections(log, n_good, multi_mic)
-    plot_repetition_spectrograms(slices, log, sweep_len, fs, mic_index, mic_label)
+    plot_repetition_spectrograms(slices, log, sweep_len, fs, mic_labels)
 """
 
 import numpy as np
@@ -145,18 +145,33 @@ def print_rejections(log: list, n_good: int, multi_mic: bool = False) -> None:
 
 
 def plot_repetition_spectrograms(slices: list, log: list, sweep_len: int, fs: int,
-                                 mic_index: int = 0, mic_label: str = "") -> None:
-    """One spectrogram per repetition; red title = rejected, dashed line = end of the sweep."""
-    fig, axes = plt.subplots(len(slices), 1, figsize=(12, 2 * len(slices)), sharex=True)
-    axes = np.atleast_1d(axes)
-    for ax, s, (n, dev, status) in zip(axes, slices, log):
-        ax.specgram(s[:, mic_index], Fs=fs, NFFT=1024, noverlap=512)
-        ax.axvline(sweep_len / fs, color="white", linestyle="--", linewidth=0.8)
+                                 mic_labels: list) -> None:
+    """
+    One spectrogram per repetition (rows) and per mic (columns). Each mic (column)
+    has its own colour scale, the same for all its repetitions, so a disturbance
+    stands out even on a quiet mic. Red title = rejected, dashed line = end of the sweep.
+    """
+    n_rep, n_mic = len(slices), len(mic_labels)
+    fig, axes = plt.subplots(n_rep, n_mic, figsize=(max(12, 3 * n_mic), 1.9 * n_rep + 0.8),
+                             sharex=True, sharey=True, squeeze=False)
+    images = [[None] * n_mic for _ in range(n_rep)]
+    for r, (s, (n, dev, status)) in enumerate(zip(slices, log)):
         rejected = "REJECTED" in status
-        ax.set_title(f"Repetition {n}: {'rejected' if rejected else 'OK'}  (loudness {dev:+.1f} dB vs. typical)",
-                     color="red" if rejected else "green", fontsize=9)
-        ax.set_ylabel("Hz", fontsize=8)
-    axes[-1].set_xlabel("Time [sec]")
-    fig.suptitle(f"Per-repetition spectrograms{' — ' + mic_label if mic_label else ''}  |  "
-                 f"red title = rejected  |  dashed line = end of the sweep", fontsize=11)
+        for c, label in enumerate(mic_labels):
+            ax = axes[r, c]
+            images[r][c] = ax.specgram(s[:, c], Fs=fs, NFFT=1024, noverlap=512)
+            ax.axvline(sweep_len / fs, color="white", linestyle="--", linewidth=0.8)
+            ax.set_title(f"Rep {n}" + (f" — {label}" if n_mic > 1 else "")
+                         + (" — rejected" if rejected else ""),
+                         color="red" if rejected else "green", fontsize=8)
+            ax.tick_params(labelsize=7)
+        axes[r, 0].set_ylabel("Hz", fontsize=8)
+    for c in range(n_mic):                       # one colour scale per mic: 100 dB below its loudest
+        top = max(10 * np.log10(images[r][c][0].max() + 1e-30) for r in range(n_rep))
+        for r in range(n_rep):
+            images[r][c][3].set_clim(top - 100, top)
+    for ax in axes[-1]:
+        ax.set_xlabel("Time [s]", fontsize=8)
+    fig.suptitle("Per-repetition spectrograms" + (f" — {mic_labels[0]}" if n_mic == 1 else " — all mics")
+                 + "  |  red title = rejected  |  dashed line = end of the sweep", fontsize=11)
     fig.tight_layout()

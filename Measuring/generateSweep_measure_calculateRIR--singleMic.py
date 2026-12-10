@@ -127,7 +127,7 @@ rec_q = check_recording(checked[:, 0], sweep, SAMPLE_RATE, T_SWEEP, T_IDLE, mic_
 rir_q = check_rir(rir, SAMPLE_RATE,
                   mic_name=mic_label + (f" (average of {n_good})" if N_REPETITIONS > 1 else ""))
 if N_REPETITIONS > 1:
-    reps.plot_repetition_spectrograms(slices, log, sweep_len, SAMPLE_RATE, 0, mic_label)
+    reps.plot_repetition_spectrograms(slices, log, sweep_len, SAMPLE_RATE, [mic_label])
 
 recommend_actions([{"mic": mic_label, "recording": rec_q, "rir": rir_q}], T_SWEEP, T_IDLE,
                   n_repetitions=N_REPETITIONS, n_rejected=n_rejected)
