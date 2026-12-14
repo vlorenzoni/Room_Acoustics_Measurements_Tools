@@ -31,10 +31,13 @@ N_REPETITIONS = 1                   # 1 = single sweep; 3–8 = average that man
                                     # and disturbed repetitions (door, footsteps) are rejected.
 REPETITION_MODE = "average"         # only used when N_REPETITIONS > 1:
                                     #   "average" = average the good repetitions (less noise, see above)
-                                    #   "best"    = keep only the repetition with the highest PNR (as Hannes
-                                    #               Rosseel did): no noise gain, but not affected by changes
-                                    #               in the room between sweeps. The plot 'Per-repetition
-                                    #               spectrograms' shows each recorded sweep with its PNR.
+                                    #   "best"    = keep only one repetition (as Hannes Rosseel did): no
+                                    #               noise gain, but not affected by changes in the room
+                                    #               between sweeps. The plot 'Per-repetition spectrograms'
+                                    #               opens with each sweep's PNR: click the one to keep
+                                    #               (or press its number key; Enter = suggested, highest
+                                    #               PNR). Typing the number in the terminal also works.
+                                    #               Only that one is turned into the RIR and saved.
                                     # Either way the script checks how similar the repetitions are and
                                     # warns when the room changed (then averaging can shorten T20/T30).
 T_SWEEP = 15                        # sec - sweep length (whole seconds). Longer = less noise:
@@ -101,27 +104,30 @@ recording = np.asarray(recording).reshape(len(recording), -1)      # (samples, m
 
 # ---------------------------------------------------------------------------
 # Repetitions: reject the disturbed ones, check how similar the others are,
-# then average the raw recordings per mic (or keep the one with the highest PNR)
+# then average the raw recordings per mic (or keep the one you choose)
 # ---------------------------------------------------------------------------
 reps.check_mode(REPETITION_MODE)
 def deconvolve(x):
     return swp.ess_parse_farina(x, inverse_sweep, T_SWEEP, T_IDLE, SAMPLE_RATE, offset=OFFSET, causality=True)
 
-slices = reps.split_repetitions(recording, period_len, N_REPETITIONS)
+slices = reps.split_repetitions(recording, period_len, N_REPETITIONS, REPETITION_MODE)
 similarity, kept = None, None
 if N_REPETITIONS > 1:
     good, log, idle_peak_db = reps.reject_disturbed(slices, sweep_len, SAMPLE_RATE, mic_names)
     reps.print_rejections(log, len(good), multi_mic=True, mode=REPETITION_MODE)
     similarity = reps.compare_repetitions(slices, good, deconvolve, SAMPLE_RATE, mic_names)
     reps.print_similarity(similarity, REPETITION_MODE, multi_mic=True)
-    if REPETITION_MODE == "best":
-        kept = similarity["best"]           # the same repetition for all mics
+    # Per-repetition spectrograms of the recorded sweeps, with the PNR of each repetition
+    rep_plot = reps.plot_repetition_spectrograms(slices, log, sweep_len, SAMPLE_RATE, [f"mic {n}" for n in mic_names],
+                                                 similarity, REPETITION_MODE)
+    if REPETITION_MODE == "best":             # you choose in the plot or terminal; Enter = suggestion
+        kept = reps.choose_repetition(similarity, log, rep_plot)   # the same repetition for all mics
 else:
     good, log, idle_peak_db = [0], [], None
 n_good     = len(good)
 n_rejected = len(slices) - n_good
 
-if kept is not None:          # "best": only the repetition with the highest PNR
+if kept is not None:          # "best": only the chosen repetition
     averaged = slices[kept]                                           # (period_len, mics)
 else:                         # average raw recordings first, THEN deconvolve once per mic — never average RIRs
     averaged = np.mean([slices[i] for i in good], axis=0)             # (period_len, mics)
@@ -130,7 +136,7 @@ else:                         # average raw recordings first, THEN deconvolve on
 if N_REPETITIONS == 1:
     tag, used = "", ""
 elif kept is not None:
-    tag, used = f"best_rep{kept + 1}_", f" (repetition {kept + 1}, highest PNR)"
+    tag, used = f"best_rep{kept + 1}_", f" (repetition {kept + 1}, " + ("highest PNR)" if kept == similarity["best"] else "your choice)")
 else:
     tag, used = f"avg{n_good}_", f" (average of {n_good} repetitions)"
 
@@ -211,11 +217,6 @@ print(f"{'═'*74}")
 # ---------------------------------------------------------------------------
 # Plots
 # ---------------------------------------------------------------------------
-# Per-repetition spectrograms: one row per repetition, one column per mic
-if N_REPETITIONS > 1:
-    reps.plot_repetition_spectrograms(slices, log, sweep_len, SAMPLE_RATE, [f"mic {n}" for n in mic_names],
-                                      similarity, REPETITION_MODE)
-
 # All six recorded sweeps side by side (the recording that was deconvolved: the
 # average of the good repetitions, or the kept one, when N_REPETITIONS > 1). A clean sweep is one bright
 # rising curve; hum, clicks or a mic that recorded nothing show up here first.

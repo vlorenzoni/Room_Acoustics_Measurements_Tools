@@ -12,12 +12,16 @@ Repeated sweeps for the measurement scripts (N_REPETITIONS setting).
                            "average" → the raw recordings of the good ones are
                                        averaged per mic and deconvolved once —
                                        RIRs are never averaged directly.
-                           "best"    → only the good repetition with the highest
-                                       PNR is kept, as in Hannes Rosseel's
-                                       chapel measurements (no noise gain, but not
-                                       affected by changes in the room between
-                                       sweeps). Repetitions that differ too much
-                                       from the others are passed over.
+                           "best"    → only one repetition is kept, as in Hannes
+                                       Rosseel's chapel measurements (no noise gain,
+                                       but not affected by changes in the room
+                                       between sweeps). The spectrograms of all
+                                       repetitions are shown first, with the one with
+                                       the highest PNR suggested (repetitions that
+                                       differ too much from the others are passed
+                                       over), and you choose by clicking it in the
+                                       plot (Enter = the suggestion). Only that repetition is
+                                       deconvolved and saved.
 
 A repetition disturbed on any mic is rejected for all mics, so every mic
 uses the same repetitions.
@@ -37,8 +41,12 @@ Functions
     compare_repetitions(slices, good, deconvolve, fs, mic_names)
     print_similarity(similarity, mode, multi_mic)
     plot_repetition_spectrograms(slices, log, sweep_len, fs, mic_labels, similarity, mode)
+    choose_repetition(similarity, log, plot)
 """
 
+import os
+import sys
+import select
 import warnings
 import numpy as np
 import matplotlib.pyplot as plt
@@ -55,7 +63,7 @@ LOCAL_TRANSIENT_DB   = 10.0  # dB  - a window of the silence after the sweep thi
 LOCAL_WINDOW_SEC     = 0.5   # s   - window length for that short-noise check
 IDLE_NOISE_LEVEL     = 1e-5  # -100 dBFS noise in the silences: prevents the mute-relay click of the
                              #       RME Fireface after 1-2 s of digital silence. 0.0 disables it.
-MIN_GOOD             = 3     # fewest good repetitions accepted
+MIN_GOOD             = 3     # fewest good repetitions accepted when averaging ("best" needs only 1)
 REPETITION_MODES     = ("average", "best")
 
 # ── similarity between repetitions ───────────────────────────────────────────
@@ -67,6 +75,11 @@ SIMILARITY_WARN_DB   = -10.0 # dB  - a repetition's RIR differing from the other
                              #       0.3 dB, roughly the limit before T20/T30 shift by a noticeable 5 %.
 FIT_RANGE_DB         = (-5.0, -25.0)   # stretch of the decay that is compared (the T20 range)
 NOISE_TAIL_S         = 1.0   # s   - end of each RIR used to measure (and remove) the noise
+
+
+def min_good(mode: str) -> int:
+    """Fewest good repetitions needed: 3 to average, 1 to keep the best one."""
+    return 1 if mode == "best" else MIN_GOOD
 
 
 def check_mode(mode: str) -> str:
@@ -100,7 +113,8 @@ def print_settings(n_repetitions: int, t_sweep: float, t_idle: float, total_s: f
     print(f"  Total duration: {total_s:.0f} s — keep the room quiet until it is finished")
 
 
-def split_repetitions(recording: np.ndarray, period_len: int, n_repetitions: int) -> list:
+def split_repetitions(recording: np.ndarray, period_len: int, n_repetitions: int,
+                      mode: str = "average") -> list:
     """Split a (samples, mics) recording into repetitions, skipping the warm-up sweep."""
     if n_repetitions == 1:
         return [recording[:period_len]]
@@ -111,7 +125,7 @@ def split_repetitions(recording: np.ndarray, period_len: int, n_repetitions: int
             print(f"  ⚠️  Repetition {i} was cut short (the recording ended early) — not used.")
             continue
         slices.append(chunk)
-    if len(slices) < MIN_GOOD:
+    if len(slices) < min(min_good(mode), n_repetitions):
         raise RuntimeError(f"Only {len(slices)} complete repetition(s) were recorded instead of "
                            f"{n_repetitions}: the recording ended early. Run the measurement again.")
     return slices
@@ -174,9 +188,10 @@ def print_rejections(log: list, n_good: int, multi_mic: bool = False, mode: str 
     if mode == "average":
         print(f"  The {n_good} good repetitions are averaged" + (" on every mic.\n" if multi_mic else ".\n"))
     else:
-        print(f"  The good repetition with the highest PNR is kept (REPETITION_MODE = \"best\").\n")
-    if n_good < MIN_GOOD:
-        raise RuntimeError(f"Only {n_good} good repetition(s) left, at least {MIN_GOOD} are needed. "
+        print(f"  You choose which repetition to keep (REPETITION_MODE = \"best\"); the good one with")
+        print(f"  the highest PNR is suggested.\n")
+    if n_good < min_good(mode):
+        raise RuntimeError(f"Only {n_good} good repetition(s) left, at least {min_good(mode)} needed. "
                            f"The room was too noisy: wait for a quieter moment, remove the noise "
                            f"source, or increase N_REPETITIONS.")
 
@@ -300,7 +315,7 @@ def print_similarity(sim: dict, mode: str = "average", multi_mic: bool = False) 
                         for v in row)
         m     = int(np.argmin(sim["low_pnr"][r]))                       # worst mic
         low   = f"{sim['low_pnr'][r, m]:3.0f} dB @ {sim['low_fc'][r, m]} Hz"
-        kept  = "  ← kept" if mode == "best" and i == sim["best"] else ""
+        kept  = "  ← suggested" if mode == "best" and i == sim["best"] else ""
         print(f"  Repetition {i + 1:<3}{cells}  {sim['pnr_db'][r].min():4.0f}   {low:<16}{kept}")
     print("  (— = too noisy in that band to compare; ! = differs too much; PNR in dB,"
           f" T30 needs {PNR_GOOD_DB})")
@@ -321,13 +336,39 @@ def print_similarity(sim: dict, mode: str = "average", multi_mic: bool = False) 
         why = ("the highest lowest-band PNR" + (" among the repetitions that agree with the others"
                if not sim["agrees"].all() and sim["agrees"].any() else "")
                + (" (none agreed with the others, so all were considered)" if not sim["agrees"].any() else ""))
-        print(f"  Kept: repetition {sim['best'] + 1} — {why}: "
-              f"{sim['low_pnr'][r].min():.0f} dB. Compare them in the plot 'Per-repetition spectrograms'.")
+        print(f"  Suggested: repetition {sim['best'] + 1} — {why}: "
+              f"{sim['low_pnr'][r].min():.0f} dB.")
+        print("  Compare them in the plot 'Per-repetition spectrograms', then choose below.")
     print()
 
 
+def _set_titles(plot: dict, kept: int = None) -> None:
+    """(Re)write the titles of the per-repetition spectrograms; kept = the chosen repetition."""
+    log, sim, mode, labels = plot["log"], plot["sim"], plot["mode"], plot["mic_labels"]
+    suggested = sim["best"] if (sim and mode == "best") else None
+    for r, (n, dev, status) in enumerate(log):
+        rejected = "REJECTED" in status
+        g        = sim["good"].index(r) if sim and r in sim["good"] else None   # row in sim arrays
+        differs  = g is not None and not sim["agrees"][g]
+        is_kept  = kept == r
+        is_sugg  = suggested == r and kept is None
+        tags     = (" — rejected" if rejected else "") + (" — differs" if differs else "")
+        if is_kept:
+            tags += " — kept" + ("" if r == suggested else " (your choice)")
+        elif suggested == r:
+            tags += " — suggested"
+        colour = ("green" if (is_kept or is_sugg) else "red" if rejected
+                  else "darkorange" if differs else "black")
+        for c, label in enumerate(labels):
+            title = f"Rep {n}" + (f" — {label}" if len(labels) > 1 else "") + tags
+            if g is not None:
+                title += f"\nPNR {sim['low_pnr'][g, c]:.0f} dB @ {sim['low_fc'][g, c]} Hz"
+            plot["axes"][r, c].set_title(title, color=colour, fontsize=8,
+                                         fontweight="bold" if (is_kept or is_sugg) else "normal")
+
+
 def plot_repetition_spectrograms(slices: list, log: list, sweep_len: int, fs: int,
-                                 mic_labels: list, sim: dict = None, mode: str = "average") -> None:
+                                 mic_labels: list, sim: dict = None, mode: str = "average") -> dict:
     """
     Spectrogram of each recorded sweep: one row per repetition, one column per mic.
     Each mic (column) has its own colour scale, the same for all its repetitions,
@@ -335,28 +376,20 @@ def plot_repetition_spectrograms(slices: list, log: list, sweep_len: int, fs: in
 
     Titles: red = rejected (disturbance). With `sim` (from compare_repetitions) the
     good repetitions also show the lowest octave-band PNR of their RIR; orange =
-    differs from the other repetitions; with mode "best" the kept one is green and bold.
+    differs from the other repetitions; with mode "best" the suggested one is green
+    and bold (after choose_repetition(): the kept one).
+
+    Returns a handle for choose_repetition().
     """
     n_rep, n_mic = len(slices), len(mic_labels)
     fig, axes = plt.subplots(n_rep, n_mic, figsize=(max(12, 3 * n_mic), (2.2 if sim else 1.9) * n_rep + 0.8),
                              sharex=True, sharey=True, squeeze=False)
     images = [[None] * n_mic for _ in range(n_rep)]
-    for r, (s, (n, dev, status)) in enumerate(zip(slices, log)):
-        rejected = "REJECTED" in status
-        g        = sim["good"].index(r) if sim and r in sim["good"] else None   # row in sim arrays
-        kept     = mode == "best" and sim is not None and sim["best"] == r
-        differs  = g is not None and not sim["agrees"][g]
-        colour   = "red" if rejected else "green" if kept else "darkorange" if differs else "black"
-        for c, label in enumerate(mic_labels):
+    for r, s in enumerate(slices):
+        for c in range(n_mic):
             ax = axes[r, c]
             images[r][c] = ax.specgram(s[:, c], Fs=fs, NFFT=1024, noverlap=512)
             ax.axvline(sweep_len / fs, color="white", linestyle="--", linewidth=0.8)
-            title = (f"Rep {n}" + (f" — {label}" if n_mic > 1 else "")
-                     + (" — rejected" if rejected else "") + (" — kept" if kept else "")
-                     + (" — differs" if differs else ""))
-            if g is not None:
-                title += f"\nPNR {sim['low_pnr'][g, c]:.0f} dB @ {sim['low_fc'][g, c]} Hz"
-            ax.set_title(title, color=colour, fontsize=8, fontweight="bold" if kept else "normal")
             ax.tick_params(labelsize=7)
         axes[r, 0].set_ylabel("Hz", fontsize=8)
     for c in range(n_mic):                       # one colour scale per mic: 100 dB below its loudest
@@ -368,8 +401,110 @@ def plot_repetition_spectrograms(slices: list, log: list, sweep_len: int, fs: in
     fig.suptitle("Per-repetition spectrograms of the recorded sweeps"
                  + (f" — {mic_labels[0]}" if n_mic == 1 else " — all mics")
                  + "\nred = rejected" + ("  |  orange = differs from the others" if sim else "")
-                 + ("  |  green = kept (highest PNR)" if mode == "best" and sim else "")
+                 + ("  |  green = suggested (highest PNR) / kept" if mode == "best" and sim else "")
                  + "  |  dashed line = end of sweep"
                  + ("\nPNR = lowest octave-band PNR of that repetition's RIR" if sim else ""), fontsize=10)
+    plot = {"fig": fig, "axes": axes, "log": log, "sim": sim, "mode": mode, "mic_labels": mic_labels}
+    _set_titles(plot)
     fig.tight_layout()
+    return plot
 
+
+_NON_GUI_BACKENDS = {"agg", "pdf", "ps", "svg", "pgf", "cairo", "template"}
+
+
+def _has_windows() -> bool:
+    """True when matplotlib draws real windows (not a file-only or inline backend)."""
+    b = plt.get_backend().lower()
+    return b not in _NON_GUI_BACKENDS and not b.startswith("module://")
+
+
+def choose_repetition(sim: dict, log: list, plot: dict) -> int:
+    """
+    Ask which repetition to keep, while the plot 'Per-repetition spectrograms' is open.
+    Answer in the plot window (click a repetition, or press its number key; Enter =
+    the suggestion) or, when the script runs in a terminal, by typing the number there.
+    The suggestion is the repetition with the highest PNR among those that agree with
+    the others. Choosing a rejected repetition needs a second confirmation (choose it
+    again). With no way to answer (no plot window and no terminal) the suggestion is
+    used. Returns the index into `slices`.
+    """
+    suggested, n_rep = sim["best"], len(log)
+    fig, axes = plot["fig"], plot["axes"]
+    gui  = _has_windows() and plt.fignum_exists(fig.number)
+    term = sys.stdin.isatty() and os.name != "nt"          # select() on the keyboard: not on Windows
+    if not gui and not term:
+        print(f"\n  No plot window and no keyboard: keeping the suggested repetition {suggested + 1}.\n")
+        choice = suggested
+    else:
+        state = {"choice": None, "pending": None}
+
+        def pick(r):
+            if "REJECTED" in log[r][2] and state["pending"] != r:
+                state["pending"] = r
+                print(f"\n  Repetition {r + 1} was rejected (a disturbance). "
+                      f"Choose it again to keep it anyway, or choose another one.")
+                return
+            state["choice"] = r
+
+        def on_click(event):
+            toolbar = getattr(fig.canvas, "toolbar", None)
+            if toolbar is not None and getattr(toolbar, "mode", ""):
+                return                              # zooming or panning, not choosing
+            for r in range(n_rep):
+                if event.inaxes in axes[r]:
+                    pick(r)
+
+        def on_key(event):
+            if event.key in ("enter", "return"):
+                state["choice"] = suggested
+            elif event.key and event.key.isdigit() and 1 <= int(event.key) <= n_rep:
+                pick(int(event.key) - 1)
+
+        cids = [fig.canvas.mpl_connect("button_press_event", on_click),
+                fig.canvas.mpl_connect("key_press_event", on_key)] if gui else []
+        where = []
+        if gui:
+            where.append("in the plot window: click a repetition (or press its number key),"
+                         " Enter = the suggestion")
+        if term:
+            where.append(f"in this terminal: type 1–{n_rep} and press Enter, or just Enter for the suggestion")
+        print(f"\nWhich repetition do you want to keep? Suggested: repetition {suggested + 1} (highest PNR,"
+              f" green in the plot 'Per-repetition spectrograms').")
+        for w in where:
+            print(f"  Choose {w}.")
+        if term:
+            print("  > ", end="", flush=True)
+
+        while state["choice"] is None:
+            if gui and plt.fignum_exists(fig.number):
+                with warnings.catch_warnings():    # keeps the windows responsive (zoom, pan)
+                    warnings.simplefilter("ignore", UserWarning)
+                    plt.pause(0.1)
+            elif not term:                          # plot closed and no terminal: use the suggestion
+                print(f"\n  The plot was closed: keeping the suggested repetition {suggested + 1}.")
+                state["choice"] = suggested
+                break
+            if term and select.select([sys.stdin], [], [], 0 if gui else 0.2)[0]:
+                line = sys.stdin.readline()
+                if line == "":                      # keyboard input ended
+                    term = False
+                    continue
+                line = line.strip()
+                if line == "":
+                    state["choice"] = suggested
+                elif line.isdigit() and 1 <= int(line) <= n_rep:
+                    pick(int(line) - 1)
+                else:
+                    print(f"  Please type a number from 1 to {n_rep}, or just press Enter.")
+                if state["choice"] is None and term:
+                    print("  > ", end="", flush=True)
+        for cid in cids:
+            fig.canvas.mpl_disconnect(cid)
+        choice = state["choice"]
+        if choice in sim["good"] and not sim["agrees"][sim["good"].index(choice)]:
+            print(f"  Note: repetition {choice + 1} differs from the others (the room changed).")
+    print(f"  → Keeping repetition {choice + 1}" + (" (the suggestion)." if choice == suggested else ".") + "\n")
+    _set_titles(plot, kept=choice)
+    fig.canvas.draw_idle()
+    return choice

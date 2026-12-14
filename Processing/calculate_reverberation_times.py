@@ -12,7 +12,7 @@ print(base_folder)
 
 # ENTER. FULL PATH and FILE NAME of the RIR you want to analyze here:
 #rir_file = base_folder / "RIRs" / "pos_test_1mic" / "rir_20260512_154926.wav"
-rir_file = "/Users/apple/Library/CloudStorage/Dropbox/My_ESAT/Scripts/Room_Acoustics_Measurements_Tools/RIRs/pos_test_1mic_with_lourdes_2/rir_20261028_172828.wav"
+rir_file = "/Users/apple/Library/CloudStorage/Dropbox/My_ESAT/Scripts/Room_Acoustics_Measurements_Tools/RIRs/pos_test_1mic_10-new/rir_avg3_20261214_165711.wav"
 
 # Check if rir_file is defined and is a valid file path
 try:
