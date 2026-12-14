@@ -53,7 +53,7 @@ This is a standalone acoustic measurement suite — no DAW required. The workflo
 | `acoustics.py` | ISO 3382-1 RT/EDT/C80/D50/Ts/DRR, Schroeder EDC, Lundeby noise estimation |
 | `acoustics_original.py` | Older version (no Lundeby, no band-filter time reversal) — no longer imported by any script |
 | `measurement_quality.py` | `check_recording()`, `check_rir()`, `check_all()`, `check_folder()` — SNR, clipping, sweep presence, truncation diagnostics; `recommend_actions()` prints the "WHAT TO DO NEXT" advice |
-| `repetitions.py` | `N_REPETITIONS` handling: playback with warm-up sweep, splitting, rejecting disturbed repetitions, per-repetition spectrograms |
+| `repetitions.py` | `N_REPETITIONS` / `REPETITION_MODE` handling: playback with warm-up sweep, splitting, rejecting disturbed repetitions, similarity check between repetitions, choosing the one with the highest PNR, per-repetition spectrograms of the recorded sweeps |
 | `py_octave_band.py` | Octave/third-octave band filtering |
 
 `acoustics.py` is the canonical acoustics module; use it for new code.
@@ -63,9 +63,10 @@ This is a standalone acoustic measurement suite — no DAW required. The workflo
 ## Key constants and conventions
 
 - **SAMPLE_RATE**: always 48000 Hz
+- **FADE_IN / FADE_OUT** (seconds, both measurement scripts): Hann fade at the start/end of the sweep (`fade_in` / `fade_out` in samples in `ess_gen_farina`), matching Hannes Rosseel's MATLAB `ESS_generator.m` (https://github.com/hrosseel/MATLAB_SpatialAnalysisReproductionChurchAcoustics) and his chapel settings (0.05 s / 0.0125 s). `cut_zerocross` is no longer used by the scripts.
 - **OFFSET**: integer sample count measured by `calibration.py` — currently ~9309–9311 samples for the Fireface UFX+ setup. Only applied when `causality=True` in `ess_parse_farina`.
 - **Audio device**: `"Fireface UFX+"` (RME). The probe script routes channels 31–36 (RME 12Mic expansion card slots 1–6).
-- **`N_REPETITIONS`** (both measurement scripts, logic in `lib/repetitions.py`): `1` = single sweep. `>1` = a warm-up sweep is prepended and discarded, disturbed repetitions are rejected (a repetition disturbed on any mic is rejected for all mics), the raw recordings are averaged, then deconvolved once — never average RIRs directly. Averaged files get `avgN_` in their name.
+- **`N_REPETITIONS`** (both measurement scripts, logic in `lib/repetitions.py`): `1` = single sweep. `>1` = a warm-up sweep is prepended and discarded, disturbed repetitions are rejected (a repetition disturbed on any mic is rejected for all mics), the raw recordings are averaged, then deconvolved once — never average RIRs directly. Averaged files get `avgN_` in their name. **`REPETITION_MODE`** (only with `N_REPETITIONS > 1`): `"average"` (default) or `"best"` = keep only the good repetition with the highest lowest-octave-band PNR (worst mic), among those that agree with the others (`best_repN_` in the name; plot 'Per-repetition spectrograms' shows each recorded sweep with its PNR, green = kept). Both modes run `compare_repetitions()`, which deconvolves each good repetition and compares it pairwise per octave band with the others in the T20 stretch of the decay (noise subtracted; median over the others, so one odd repetition stands out alone); above `SIMILARITY_WARN_DB` the room changed between sweeps and averaging would shorten T20/T30. PNR values come from `measurement_quality.rir_pnr()`, the same calculation as `check_rir()`.
 - **Data directories** (`Recordings/`, `RIRs/`, `Calibration/`) are gitignored — they hold large WAV files.
 
 ## Processing script file selection

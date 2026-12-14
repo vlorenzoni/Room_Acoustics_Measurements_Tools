@@ -28,8 +28,8 @@ import scipy as sp
 
 
 def ess_gen_farina(f_start: int, f_final: int, t_sweep: float, t_idle: float,
-                   fs: int, fade_in: int = 0, cut_zerocross: bool = False, sweep_gain: float = 1.0
-                   ) -> Tuple[np.ndarray, np.ndarray]:
+                   fs: int, fade_in: int = 0, cut_zerocross: bool = False, sweep_gain: float = 1.0,
+                   fade_out: int = 0) -> Tuple[np.ndarray, np.ndarray]:
     """
     Generate a single Exponential Sine Sweep (ESS) and the inverse signal,
     which is used to calculate Room Impulse Responses (RIRs) according to
@@ -46,7 +46,14 @@ def ess_gen_farina(f_start: int, f_final: int, t_sweep: float, t_idle: float,
         fs: int
             Sampling frequency in Hz.
         fade_in: int, optional
-            Number of window length fade in samples. Defaults to zero.
+            Length of the fade-in in samples (rising half of a Hann window).
+            Defaults to zero.
+        fade_out: int, optional
+            Length of the fade-out in samples (falling half of a Hann window).
+            Defaults to zero. As in the MATLAB ESS_generator.m by the same
+            author, where one Hann window of length wlen is split over both
+            ends: fade_in = fade_out = wlen / 2. The inverse is computed from
+            the faded sweep.
         cut_at_zerocross: bool, optional
             If this flag is set to `True`, cut ESS at the last zero-crossing,
             reducing the signal duration. This is done to prevent abrupt
@@ -66,8 +73,9 @@ def ess_gen_farina(f_start: int, f_final: int, t_sweep: float, t_idle: float,
                    np.power(R, (t / t_sweep)) - 1))
 
     if (fade_in > 0):
-        sweep[0:fade_in] = (sweep[0:fade_in] * np.sin(np.arange(0, fade_in)
-                                                      / fade_in * np.pi / 2))
+        sweep[0:fade_in] *= np.hanning(2 * fade_in)[:fade_in]
+    if (fade_out > 0):
+        sweep[-fade_out:] *= np.hanning(2 * fade_out)[fade_out:]
 
     if (cut_zerocross):
         for idx, sample in enumerate(sweep[::-1]):
@@ -76,7 +84,8 @@ def ess_gen_farina(f_start: int, f_final: int, t_sweep: float, t_idle: float,
                                                math.log(R)))
                 print("Warning: sweep cutoff at last zero-crossing. Final "
                       f"frequency is: {np.floor(max_freq)} Hz")
-                sweep[-idx:] = np.zeros(idx)
+                if idx > 0:                  # idx 0: the sweep already ends at zero
+                    sweep[-idx:] = np.zeros(idx)
                 break
 
     inverse = C * np.power(R, -(t/t_sweep)) * np.flip(sweep)

@@ -271,6 +271,26 @@ def _plot_recording(rec, sweep, fs, label, lag, t_sweep, t_idle):
 #  2. RIR quality check
 # ══════════════════════════════════════════════════════════════════════════════
 
+def rir_pnr(rir: np.ndarray, fs: int, noise_tail_s: float = NOISE_TAIL_S) -> dict:
+    """
+    PNR (peak-to-noise ratio) of a RIR, broadband and per octave band, with the
+    noise taken from the last `noise_tail_s` seconds — the same values check_rir()
+    reports. Returns {"pnr_db": float, "band_pnr_db": {fc: float}}.
+    """
+    rir         = np.asarray(rir, dtype=float)
+    n           = len(rir)
+    noise_start = n - min(int(noise_tail_s * fs), n // 2)
+    noise_power = np.mean(rir[noise_start:] ** 2) + 1e-30
+    direct_idx  = int(np.argmax(np.abs(rir)))
+    onset       = max(direct_idx - int(0.001 * fs), 0)
+    band_pnr    = {}
+    for fc in OCTAVE_BANDS_HZ:
+        x = bandpass_filter(rir[::-1], fc, fs)[::-1]   # time-reversed: filter ringing ends up before onset
+        if np.any(x):
+            band_pnr[fc] = 10 * np.log10(np.max(x[onset:] ** 2) / (np.mean(x[noise_start:] ** 2) + 1e-30))
+    return {"pnr_db": 10 * np.log10(np.max(rir ** 2) / noise_power), "band_pnr_db": band_pnr}
+
+
 def check_rir(
     rir:          np.ndarray,
     fs:           int,
@@ -530,6 +550,8 @@ def recommend_actions(
     t_idle:           float,
     n_repetitions:    int  = 1,
     n_rejected:       int  = 0,
+    repetition_mode:  str  = "average",
+    unstable_bands:   list = None,
 ) -> list:
     """
     Print what to change before the next measurement, based on the results of
@@ -543,15 +565,20 @@ def recommend_actions(
     t_sweep, t_idle  : sweep and idle length used, in seconds
     n_repetitions    : N_REPETITIONS setting (1 = single sweep, more = averaged)
     n_rejected       : repetitions rejected because of a disturbance
+    repetition_mode  : REPETITION_MODE setting, "average" or "best" (only with n_repetitions > 1)
+    unstable_bands   : octave bands where the repetitions differed too much (the room
+                       changed between sweeps), from repetitions.compare_repetitions()
 
     The advice names the settings at the top of the measurement scripts:
-    T_SWEEP, T_IDLE and N_REPETITIONS.
+    T_SWEEP, T_IDLE, N_REPETITIONS and REPETITION_MODE.
 
     Returns
     -------
     list of suggestion strings (empty when no change is needed)
     """
-    averaging = n_repetitions > 1
+    repeating = n_repetitions > 1                                   # several sweeps played
+    averaging = repeating and repetition_mode == "average"          # ... and averaged
+    unstable  = unstable_bands or []
     advice = []
     recs = [(r["mic"], r["recording"]) for r in results if r.get("recording")]
     rirs = [(r["mic"], r["rir"]) for r in results if r.get("rir")]
@@ -619,8 +646,8 @@ def recommend_actions(
         # Order: 1) longer sweep (and silence), 2) microphone gain, 3) more repetitions
         # (worth trying anyway), then speaker, room and T20.
         # Longer sweep: realistic, capped length
-        # when averaging, every repetition gets longer, so at most double the sweep
-        cap   = min(2 * t_sweep, MAX_SWEEP_S) if averaging else MAX_SWEEP_S
+        # with several sweeps, every repetition gets longer, so at most double the sweep
+        cap   = min(2 * t_sweep, MAX_SWEEP_S) if repeating else MAX_SWEEP_S
         t_new = min(max(math.ceil(t_sweep * factor), t_sweep + 1), cap)
         if t_new > t_sweep:
             gain = 10 * math.log10(t_new / t_sweep)
@@ -640,7 +667,14 @@ def recommend_actions(
             opts.append(f"Turn up the microphone gain {which} (to about {TARGET_PEAK_DBFS} dBFS) "
                         f"and measure again — that alone may solve it.")
         # Repetitions: worth trying anyway, never more than MAX_REPETITIONS
-        if averaging:
+        if unstable:
+            pass                    # the room changed between sweeps: averaging is not the answer
+        elif repeating and not averaging:
+            n_kept = max(n_repetitions - n_rejected, 1)
+            opts.append(f'Also worth trying: set REPETITION_MODE = "average" (now "best") — averaging '
+                        f'the {n_kept} good repetitions gives about +{10 * math.log10(n_kept):.0f} dB. '
+                        f'The repetitions agreed well, so averaging is safe here.')
+        elif averaging:
             n_kept = max(n_repetitions - n_rejected, 1)
             n_need = math.ceil(n_kept * factor) + n_rejected
             n_new  = min(n_need, MAX_REPETITIONS)
@@ -693,6 +727,26 @@ def recommend_actions(
         advice.append(f"THE ROOM WAS NOISY — {n_rejected} of the {n_repetitions} repetitions {were} thrown away "
                       f"because of a disturbance (a door, footsteps, talking …). Wait for a quieter "
                       f"moment or remove the noise source, then measure again.")
+
+    # ── repetitions: the room changed between sweeps ─────────────────────────
+    if unstable:
+        where = ", ".join(unstable)
+        if averaging:
+            what = ("Averaging repetitions that do not line up makes the late decay too weak, so "
+                    "T20/T30 there may come out too short. Options, in this order:\n"
+                    f"a) Use one long sweep instead of several short ones: set N_REPETITIONS = 1 and "
+                    f"T_SWEEP = {min(t_sweep * n_repetitions, MAX_SWEEP_S):g} (now {t_sweep:g} s).\n"
+                    f'b) Keep the repetitions but use only the one with the highest PNR: set REPETITION_MODE = "best".\n'
+                    "c) Remove the cause (close windows, switch off ventilation) and measure again.")
+        else:
+            what = ("Only one repetition (the one with the highest PNR) was used, so this result is not affected, "
+                    "but do not switch to averaging under these conditions. A single long sweep "
+                    f"(N_REPETITIONS = 1, T_SWEEP = {min(t_sweep * n_repetitions, MAX_SWEEP_S):g}) "
+                    "is an alternative.")
+        advice.append(f"THE ROOM CHANGED BETWEEN THE SWEEPS at {where} — the repetitions do not "
+                      f"match well there (see 'Checking how similar the repetitions are' above). "
+                      f"Usual causes: air movement from ventilation, heating or open windows, a "
+                      f"temperature change, or people moving in the room. " + what)
 
     _print_advice(advice)
     return advice
