@@ -31,7 +31,7 @@ N_REPETITIONS = 1                   # 1 = single sweep; 3–8 = average that man
                                     # and disturbed repetitions (door, footsteps) are rejected.
 REPETITION_MODE = "average"         # only used when N_REPETITIONS > 1:
                                     #   "average" = average the good repetitions (less noise, see above)
-                                    #   "best"    = keep only one repetition (as Hannes Rosseel did): no
+                                    #   "best"    = keep only one repetition: no
                                     #               noise gain, but not affected by changes in the room
                                     #               between sweeps. The plot 'Per-repetition spectrograms'
                                     #               opens with each sweep's PNR: click the one to keep
@@ -51,9 +51,8 @@ SAMPLE_RATE = 48000                 # Hz   - must match your audio interface
 F_START     = 20                    # Hz   - practical lower limit for speakers
 F_FINAL     = 22000                 # Hz   - slightly below Nyquist to avoid ADC filter ringing
 VOLUME      = 0.89                  # gain - ~-1 dBFS, leaves headroom to avoid clipping
-FADE_IN     = 0.05                  # sec  - Hann fade at the start and end of the sweep, as in Hannes
-FADE_OUT    = 0.0125                #        Rosseel's chapel measurements (wlen_start = 19200 and
-                                    #        wlen_end = 4800 samples at 192 kHz, half a window per end)
+FADE_IN     = SAMPLE_RATE // 20     # samples - Hann fade-in at the sweep start  (SAMPLE_RATE // 20 = 0.05 s)
+FADE_OUT    = SAMPLE_RATE // 80     # samples - Hann fade-out at the sweep end   (SAMPLE_RATE // 80 = 0.0125 s)
 
 # ENTER POSITION
 position = "test_prob_with_lourdes"  # used for folder naming when saving recordings and RIRs
@@ -75,7 +74,7 @@ n_mics      = len(mic_names)
 # ---------------------------------------------------------------------------
 sweep, inverse_sweep = swp.ess_gen_farina(
         F_START, F_FINAL, T_SWEEP, T_IDLE, SAMPLE_RATE,
-        fade_in=int(FADE_IN * SAMPLE_RATE), fade_out=int(FADE_OUT * SAMPLE_RATE),
+        fade_in=FADE_IN, fade_out=FADE_OUT,
         sweep_gain=VOLUME
     )
 period_len = len(sweep)                               # samples per sweep + silence

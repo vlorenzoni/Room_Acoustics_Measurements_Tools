@@ -18,13 +18,13 @@ from lib.measurement_quality import check_recording, check_rir, recommend_action
 #     Large hall / gymnasium      : 1.5 – 3.0 s
 #     Church / cathedral          : 3.0 – 8.0 s
 
-N_REPETITIONS = 3                  # 1 = single sweep; 3–8 = average that many sweeps.
+N_REPETITIONS = 2                  # 1 = single sweep; 3–8 = average that many sweeps.
                                     # Averaging gains 10*log10(N) dB: 4 → +6 dB, 5 → +7 dB, 8 → +9 dB.
                                     # With N > 1 one extra warm-up sweep is played and discarded,
                                     # and disturbed repetitions (door, footsteps) are rejected.
 REPETITION_MODE = "best"  #average#       # only used when N_REPETITIONS > 1:
                                     #   "average" = average the good repetitions (less noise, see above)
-                                    #   "best"    = keep only one repetition (as Hannes Rosseel did): no
+                                    #   "best"    = keep only one repetition: no
                                     #               noise gain, but not affected by changes in the room
                                     #               between sweeps. The plot 'Per-repetition spectrograms'
                                     #               opens with each sweep's PNR: click the one to keep
@@ -33,7 +33,7 @@ REPETITION_MODE = "best"  #average#       # only used when N_REPETITIONS > 1:
                                     #               Only that one is turned into the RIR and saved.
                                     # Either way the script checks how similar the repetitions are and
                                     # warns when the room changed (then averaging can shorten T20/T30).
-T_SWEEP = 6                         # sec - sweep length (whole seconds). Longer = less noise:
+T_SWEEP = 10                         # sec - sweep length (whole seconds). Longer = less noise:
                                     #       doubling gives +3 dB. Suggested: single sweep 3–4 × RT60,
                                     #       when averaging 2 × RT60 is enough; at least 3 s.
 T_IDLE  = 6                         # sec - silence after each sweep (whole seconds): at least RT60 + 1 s.
@@ -41,12 +41,11 @@ T_IDLE  = 6                         # sec - silence after each sweep (whole seco
                                     #       so the room must be silent by then.
 
 SAMPLE_RATE = 48000                 # Hz   - must match your audio interface
-F_START     = 20                    # Hz   - practical lower limit for speakers
+F_START     = 40                    # Hz   - practical lower limit for speakers
 F_FINAL     = 22000                 # Hz   - slightly below Nyquist to avoid ADC filter ringing
-VOLUME      = 0.05                  # gain - ~-1 dBFS, leaves headroom to avoid clipping
-FADE_IN     = 0.05                  # sec  - Hann fade at the start and end of the sweep, as in Hannes
-FADE_OUT    = 0.0125                #        Rosseel's chapel measurements (wlen_start = 19200 and
-                                    #        wlen_end = 4800 samples at 192 kHz, half a window per end)
+VOLUME      = 0.02                  # gain - ~-1 dBFS, leaves headroom to avoid clipping
+FADE_IN     = SAMPLE_RATE // 20     # samples - Hann fade-in at the sweep start  (SAMPLE_RATE // 20 = 0.05 s)
+FADE_OUT    = SAMPLE_RATE // 80     # samples - Hann fade-out at the sweep end   (SAMPLE_RATE // 80 = 0.0125 s)
 
 # ENTER POSITION
 position = "test_1mic_10-new"   # used for folder naming when saving recordings and RIRs
@@ -67,7 +66,7 @@ base_folder = Path(__file__).parent.parent
 # ---------------------------------------------------------------------------
 sweep, inverse_sweep = swp.ess_gen_farina(
         F_START, F_FINAL, T_SWEEP, T_IDLE, SAMPLE_RATE,
-        fade_in=int(FADE_IN * SAMPLE_RATE), fade_out=int(FADE_OUT * SAMPLE_RATE),
+        fade_in=FADE_IN, fade_out=FADE_OUT,
         sweep_gain=VOLUME
     )
 period_len = len(sweep)                               # samples per sweep + silence
